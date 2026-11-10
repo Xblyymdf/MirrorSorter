@@ -438,6 +438,11 @@ check("顶栏只隐导航条目(slimNav逐条目+LOGO豁免+tick补隐), 无整�
       and "bili-header__channel" not in _ownui and ".left-entry{" not in _ownui)
 check("播放页筛选设置行(mPlayRel 回显+保存)",
       'id="mPlayRel"' in _idx and "m_play_related" in _appj)
+check("视频选集1 右栏接管保留原生选集(.rcmd-tab > .video-pod), 只藏推荐; 无选集不留空档",
+      ":not(.rcmd-tab):not(.video-pod)" in _ownui_c
+      and ".rcmd-tab>*:not(.video-pod):not(.teleport)" in _ownui_c
+      and ".rcmd-tab:not(:has(.video-pod))" in _ownui_c)
+
 check("自有UI启动遮罩(挂载前原生评论区/右栏 visibility 隐藏防闪现, 摘除+路由复位齐备)",
       "msx-ownui-boot" in _ownui and "bootMaskOn" in _ownui and "bootMaskOff" in _ownui
       and "visibility:hidden!important" in _ownui)
@@ -694,6 +699,31 @@ check("bug7 地址栏文字未悬停时降低不透明度(悬停/编辑回满)",
       and 'else _blend(st["fg"], st["tb_bg"], 0.' in _nb_src
       and "def _set_tb_hover(v)" in _nb_src
       and "tb.MouseEnter" in _nb_src and "tb.MouseLeave" in _nb_src)
+# v0.4.55 用户报"为什么老是聚焦到地址输入栏": 地址栏只该靠用户点击获焦。
+# 真因: TextBox 是窗口里唯一 TabStop 的原生控件 —— 持有焦点的 WebView2 一被隐藏/重建
+# (切标签、全屏、页面窗口重建), WinForms 自动把焦点送给它, 而旧 on_tb_focus 无条件进入
+# 编辑态 ⇒ "没点它也在闪光标/全选网址"。修法 = TabStop=False + 被动获焦把焦点交回网页。
+check("地址栏1 不是 Tab 停靠点(TabStop=False), 从源头挡掉被动获焦",
+      "tb.TabStop = False" in _nb_src)
+check("地址栏2 被动获焦时还原显示并把焦点交回网页(只有用户点击才进编辑态)",
+      "def _settle_focus()" in _nb_src
+      and 'by_user = bool(st.get("tb_click"))' in _nb_src
+      and 'fn = getattr(api, "focus_page", None)' in _nb_src
+      and "def focus_page(self)" in _aw_src
+      and 'tab.get("float")' in _aw_src)
+check("地址栏3 静止态文字 80% 不透明度(悬停/编辑回满对比度)",
+      'else _blend(st["fg"], st["tb_bg"], 0.80))' in _nb_src)
+_n_show = len([c for c in calls if c[0] == "show"])
+check("地址栏4 focus_page 把焦点交回当前网页",
+      api2.focus_page() == "ok"
+      and len([c for c in calls if c[0] == "show"]) == _n_show + 1)
+_act_tab = next(t for t in api2._tabs if t["id"] == api2._active)
+_act_tab["float"] = True
+_n_show = len([c for c in calls if c[0] == "show"])
+check("地址栏5 悬浮标签不从主窗口抢焦点",
+      api2.focus_page() == "no-page"
+      and len([c for c in calls if c[0] == "show"]) == _n_show)
+_act_tab["float"] = False
 
 # ---------- 3g. 顶栏视觉重做(v0.4.43dsk): 对标 Chrome/Edge 的结构性约定 ----------
 # 用户原话: "优化一下我们的顶栏, 我们做的实在是太差了, 完全不如谷歌和 edge"。
@@ -934,12 +964,19 @@ check("评论显示1 「显示屏蔽」时原样放出原文 + 纯 CSS「已屏�
       and "data-msx-hide" in _cf_src
       and "REDACT_TXT" not in _cf_src)   # 旧占位文案已彻底移除
 
-check("评论翻页1 屏蔽后补泵翻页(哨兵还在视口就替组件 getList, 到底/加载中不重复)",
+check("评论翻页1 屏蔽后补泵翻页(哨兵还在视口就替组件 getList, 到底/加载中不重复; 永不永久收手)",
       "function pump()" in _cf_src
       and "continueTrigger" in _cf_src
       and "inst.getList()" in _cf_src
-      and "inst.showEnd || inst.showSpinner || inst.showContinuations" in _cf_src
-      and "getBoundingClientRect" in _cf_src)
+      and "inst.showSpinner || inst.showContinuations" in _cf_src
+      and "if (inst.showEnd) return;" in _cf_src
+      and "getBoundingClientRect" in _cf_src
+      # v0.4.54: 屏蔽压短后的评论区可能连滚动都没有; 哨兵缺失要退回页面滚动位置判断
+      and "function pumpAtBottom" in _cf_src
+      # 游标前进也算进展; 扑空只做退避(≤15s)且到期自动重试, 不能像旧实现那样永久停
+      and "paginationStr" in _cf_src
+      and "Math.min(15000, 900 * pumpStall)" in _cf_src
+      and "pumpStall >= 6" not in _cf_src)
 
 # ---------- 3b. 快速文本分析(v0.3.1.43dsk) ----------
 # 产品要求: ① 内置 50MB+ 本地模型; ② 视频标题+简介 / 弹幕 / 评论 三条链路;
@@ -1306,10 +1343,15 @@ check("常驻6 设置页两行: 默认关 + 只在 shell_info.tray 的桌面壳�
       # 自启要写注册表 -> 失败必须能回滚高亮并把原因说出来, 不能静默
       and 'save("/api/settings", { ui_autostart: b.dataset.v }' in _ajs_src
       and 'return self.send_json(\n                            {"ok": False, "error": "开机自启没设上' in _app_src)
-check("常驻7 从托盘回来即换一屏(与顶栏刷新同一条路, 不重载页面)",
+check("常驻7 从托盘回来只刷新一次(读隐藏期已换好的一批, 不再踢构建)",
       "window.__msxRefreshFeed = function" in _ajs_src
-      and "refreshFeed()" in _ajs_src
-      and "window.__msxRefreshFeed && window.__msxRefreshFeed()" in _tr_src
+      and "async function resumeFeed()" in _ajs_src
+      and "async function refreshFeed()" in _ajs_src
+      # 隐藏期已换批 → resume(不踢构建); 窗口本来就开着点「换一批」→ rotate
+      and "window.__msxRefreshFeed('resume')" in _tr_src
+      and "window.__msxRefreshFeed('rotate')" in _tr_src
+      # 隐藏态在 show_window 里原子翻回可见: 重复叫醒不会各刷一次
+      and "with self._lock:\n            was_hidden = self._hidden" in _tr_src
       # 只对 0 号(信息流)标签动手: 网页标签上不能把用户正在看的页面刷掉
       and "tid == 0" in _tr_src)
 

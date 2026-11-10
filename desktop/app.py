@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-洞鉴虚明 · 基础版 (v0.4.53dsk)
+洞鉴虚明 · 基础版 (v0.4.55dsk)
 ==========================
 本地运行的洞鉴虚明：读取 B站 内容 → 黑白名单/AI 分拣 → 推荐流 + 数据源状态 + AI 聊天。
 
@@ -73,7 +73,7 @@ if _PORT_ENV:
         PORTS = (int(_PORT_ENV),)
     except Exception:
         pass
-APP_VER = "v0.4.53dsk"   # 与 web/index.html 页脚保持一致; 窗口壳(app_window.py)标题也用它
+APP_VER = "v0.4.55dsk"   # 与 web/index.html 页脚保持一致; 窗口壳(app_window.py)标题也用它
 # 本机回环请求必须绕过系统代理: 用户开着 Clash/V2Ray/公司代理时, 环境里的 http_proxy 会把
 # 127.0.0.1 的请求转给代理服务器, 轻则 502, 重则心跳连续失败 -> 悬浮球探活 2 轮不过自我了断,
 # 表现为「球莫名消失/点定位没反应」。这里建一个禁用代理的 opener 专供本地调用; 外网 API 仍走
@@ -15568,6 +15568,8 @@ class Handler(BaseHTTPRequestHandler):
                            else "正常" if time.time() - last < 3600 else "久未更新")
             with _uni_lock:
                 pool_n = len(_universe["items"])
+                uni_gen = _universe["gen"]
+                uni_building = _universe["building"]
             sources = [{"name": "B站", "status": bili_status,
                         "last_fetch": last, "fetched_today": st["received"],
                         "filtered_today": st["filtered"], "error": sget("fetch_error")}]
@@ -15606,6 +15608,9 @@ class Handler(BaseHTTPRequestHandler):
                                    # 前端用它决定空态是"正在准备内容…"还是"去配来源"
                                    "configured": user_configured(),
                                    "items": pool_n,
+                                   # 前端从托盘恢复时用它判断"隐藏期那一轮换批落地没有":
+                                   # gen 变了才重读一次, 没变就保持当前这屏(不重复刷新)。
+                                   "gen": uni_gen, "building": bool(uni_building),
                                    "summary": st, "ai_scoring": dict(_score_progress),
                                    "funnel": {"labels": _FUNNEL_LABELS, "counts": funnel_stats()},
                                    # 最近一分钟各站点真实发出的请求数(排查"是不是在刷站")

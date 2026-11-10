@@ -775,6 +775,24 @@ class ShellApi:
         pages.show(tid)   # 焦点交回页面(浏览器习惯: 导航后地址栏失焦)
         return "ok"
 
+    def focus_page(self):
+        """把键盘焦点还给当前网页(地址栏被动获焦时调; v0.4.55)。
+
+        地址栏只该由用户点击获得焦点。隐藏/重建 WebView2 时 Windows 会把焦点甩给
+        同窗唯一可选中的原生控件(地址栏), navbar 在被动获焦时调这里交回页面。
+        悬浮标签的控件在独立窗口里, 不能从主窗口抢它的焦点。
+        """
+        pages = self._pages
+        if pages is None:
+            return "no-pages"
+        with self._lock:
+            tid = self._active
+            tab = next((x for x in self._tabs if x["id"] == tid), None)
+        if tab is None or tab.get("float"):
+            return "no-page"
+        pages.show(tid)
+        return "ok"
+
     def nav_input(self, raw):
         """地址栏回车入口: 网址直接去; 普通文字按默认搜索引擎搜。
         带协议头却不是 http(s) 的输入(file:/javascript: 等)仍然拒绝。"""

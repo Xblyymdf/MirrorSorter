@@ -70,7 +70,7 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
         "chip_hover": False,  # 指针落在 AI chip 上
         "hover": None,        # "back" / "fwd" / "reload"
         "edit": False,        # 地址栏正在编辑(聚焦) —— 期间不覆盖显示值
-        "tb_hover": False,    # 指针在地址栏文字上(未悬停时文字降为 70% 不透明度)
+        "tb_hover": False,    # 指针在地址栏文字上(静止态文字为 80% 不透明度)
         # 配色: 与标签栏同一套 ui_bg_scheme(watcher 轮询推送)
         # ★ 工具栏底色取 scheme 的 **active**(= 激活标签色), 而不是 bar: 这样激活标签
         #   的底边与工具栏同色, 两者连成一片 —— 浏览器顶栏最关键的一条结构。scheme 里的
@@ -184,7 +184,11 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
     tb.Font = tb_font
     tb.BackColor = st["tb_bg"]
     tb.ForeColor = st["tb_fg"]
-    tb.TabStop = True
+    # ★ 地址栏不是 Tab 停靠点(v0.4.55): 它只该靠用户点击获得焦点。TabStop=True 时,
+    #   持有焦点的 WebView2 一被隐藏/重建(切标签、全屏、页面窗口重建), WinForms 就会把
+    #   焦点自动送给同窗唯一可选中的控件 = 这个 TextBox → 没点它也进入编辑态, 表现就是
+    #   "老是自动聚焦地址栏"。设 False 不影响鼠标点击后的输入/全选。
+    tb.TabStop = False
     # ★ set_cue 不在这里调(v0.4.50 修): 它要读 tb.Handle, 而取 Handle 会当场创建句柄。
     #   本函数是在 gui_ready 的**后台线程**上跑的, 在这里创建出来的句柄再让 UI 线程的 bar
     #   收养, WinForms 会抛「在某个线程上创建的控件不能成为在另一个线程上创建的控件的父级」,
@@ -218,11 +222,11 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
         st["tb_bg"] = _blend(st["strip"], st["bar"], 0.85)
 
     def _apply_tb_fg():
-        # 0.82 而不是 0.7: 0.7 那档在深色主题下像"禁用态", 地址栏显得死气沉沉;
-        # 0.82 既压住了纯白的刺眼, 又保住了"这是当前地址"的可读性。
+        # 静止态 80% 不透明度(用户指定, v0.4.55): 压住纯白的刺眼, 又保住"这是当前地址"
+        # 的可读性; 悬停/编辑时回到满对比度, 方便读网址和改字。
         try:
             tb.ForeColor = (st["fg"] if (st["edit"] or st["tb_hover"])
-                            else _blend(st["fg"], st["tb_bg"], 0.82))
+                            else _blend(st["fg"], st["tb_bg"], 0.80))
         except Exception:
             pass
 
@@ -476,26 +480,47 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
         st["tb_click"] = True
 
     def on_tb_focus(_s=None, _a=None):
-        st["edit"] = True
-        _apply_tb_fg()
-        try:                     # 聚焦 → 胶囊描边变强调色, 要重画底板
-            bar.Invalidate()
-        except Exception:
-            pass
-
-        def _sel_all():
-            # 只给"用户自己点进来"的焦点全选。被动获焦不能全选 —— 隐藏 WebView2 时
-            # Windows 会把焦点临时甩给本框, 否则切标签瞬间网址会闪一下高亮。
-            want = bool(st.get("tb_click"))
+        # GotFocus 先于 MouseDown 触发(Control.WmMouseDown 先 Focus() 再 OnMouseDown),
+        # 所以"是不是用户点进来的"要延后一拍看 tb_click。
+        # 被动获焦(隐藏/重建 WebView2 时 Windows 把焦点甩给同窗唯一可聚焦的原生控件)
+        # 绝不进入编辑态: 旧实现一收到 GotFocus 就点亮描边、显示光标, 用户看到的就是
+        # "老是自动聚焦地址栏"。TabStop=False 已从源头挡掉大部分, 这里再兜一层:
+        # 不是用户点进来的焦点, 立刻还给当前网页。
+        def _settle_focus():
+            by_user = bool(st.get("tb_click"))
             st["tb_click"] = False
-            if want and tb.Focused:
-                try:
-                    tb.SelectAll()
+            if by_user:
+                st["edit"] = True
+                _apply_tb_fg()
+                try:                 # 用户聚焦 → 胶囊描边变强调色, 要重画底板
+                    bar.Invalidate()
                 except Exception:
                     pass
+                if tb.Focused:
+                    try:
+                        tb.SelectAll()
+                    except Exception:
+                        pass
+                return
+            st["edit"] = False
+            try:
+                tb.Text = st["url"]
+            except Exception:
+                pass
+            _apply_tb_fg()
+            try:
+                bar.Invalidate()
+            except Exception:
+                pass
+            try:
+                fn = getattr(api, "focus_page", None)
+                if fn is not None:
+                    fn()
+            except Exception:
+                pass
 
         try:
-            tb.BeginInvoke(WinForms.MethodInvoker(_sel_all))
+            tb.BeginInvoke(WinForms.MethodInvoker(_settle_focus))
         except Exception:
             pass
 

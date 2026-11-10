@@ -628,26 +628,51 @@
     BLK_HOSTS = found;
   }
 
-  /* 翻页补泵(2026-10-10 用户反馈 ①):
-   * 被屏蔽的评论整条 display:none 会把列表压短, B站评论组件的哨兵(#continuations .trigger)
-   * 长期停在视口里 → IntersectionObserver 不再产生"进入视口"事件 → 组件不再 getList(),
-   * 往下滚就停在当前页(组件 getList 只在 list 非空且未被拦截时才追加)。
-   * 这里替组件盯着那个哨兵: 只要它还在视口里、组件又没在加载/没到底, 就替它翻下一页。 */
-  var pumpBusy = false, pumpStall = 0, pumpLastLen = -1;
-  var pumpBegin = 0, pumpHoldAt = 0, pumpWakeAt = 0;
+  /* 翻页补泵(2026-10-10 用户反馈 ①; v0.4.54 再加固):
+   * 组件真正用的不是 IntersectionObserver, 而是 window 上的 scroll 监听(反编译
+   * bili-comments 包实证: connectedCallback 里 addLoadEvent() 跑在首帧之前, 那时
+   * continueTrigger 还不存在 → 走 scroll 分支)。它只在**有滚动事件**时翻页,
+   * 且加载态未复位时会静默吞掉滚动 —— 被屏蔽的评论整条 display:none 把列表压得比
+   * 视口还矮时, 页面根本没得滚, 于是一直停在当前页(用户反复报的"拉不到头")。
+   * 这里替组件盯着: 只要没到底、组件空闲、且用户就在评论区底部, 就替它翻下一页。
+   * v0.4.54 三条:
+   *   ① 连续扑空不再永久收手 —— 只按上限退避重试, 永远不会"再也不翻";
+   *   ② paginationStr(游标)前进也算进展 —— 热排分页会吐整页重复, 列表长度不涨
+   *      但游标在走, 旧实现会把它误判成卡死; ③ 哨兵缺失/被换掉时, 退回页面滚动
+   *      位置判断"在不在底部"(列表比视口还矮、页面滚不动时也算在底部)。 */
+  var pumpBusy = false, pumpStall = 0, pumpLastLen = -1, pumpLastOff = "";
+  var pumpBegin = 0, pumpHoldAt = 0, pumpWakeAt = 0, pumpRetryAt = 0;
   var PUMP_HOLD = 9000;   // getList 超过这么久不落地/加载态不消失 → 当卡死强拆
   function cfInst() {
     var c = cfCommentEl();
     return (c && typeof c.getList === "function") ? c : null;
   }
-  /* 用户一动滚动就复位「连续扑空」计数: 旧实现扑空 6 次后永久收手,
-     哪怕继续往下拉也不再补页 —— 这是「拉着拉着就卡死」的来源之一。 */
+  /* 用户一动滚动就复位「连续扑空」计数, 并尽快补一泵。 */
   function wakePump() {
     pumpStall = 0;
+    pumpRetryAt = 0;
     var now = Date.now();
     if (now - pumpWakeAt < 350) return;
     pumpWakeAt = now;
     try { setTimeout(pump, 60); } catch (e) {}
+  }
+  /* 用户是不是已经到评论区底部(可以代他翻页)?
+     优先看组件哨兵(它才是"还有下一页"的锚点); 哨兵不在时退回页面滚动位置:
+     列表被压得比视口还矮时页面根本滚不动, 那同样算"在底部"。 */
+  function pumpAtBottom(inst, vh) {
+    var trig = null;
+    try { trig = inst.continueTrigger; } catch (e) {}
+    if (trig && trig.isConnected !== false) {
+      try {
+        var rc = trig.getBoundingClientRect();
+        return rc.top < vh + 500;
+      } catch (e) {}
+    }
+    var de = document.documentElement || {};
+    var sh = Math.max(de.scrollHeight || 0,
+                      (document.body && document.body.scrollHeight) || 0);
+    var st = window.scrollY || de.scrollTop || 0;
+    return sh - (st + vh) < 700;
   }
   function pump() {
     if (!hidMain) return;
@@ -656,7 +681,9 @@
       if (now - pumpBegin < PUMP_HOLD) return;
       pumpBusy = false;   // 组件 Promise 一直不落地 → 解锁, 下一轮重试
       pumpStall++;
+      pumpRetryAt = now + Math.min(15000, 900 * pumpStall);
     }
+    if (now < pumpRetryAt) return;    // 扑空退避(到期自动再试, 不会永久停)
     var inst = cfInst();
     if (!inst) return;
     // 组件的加载态(showContinuations/showSpinner)可能因为一次失败请求永远挂住;
@@ -669,27 +696,35 @@
     } else {
       pumpHoldAt = 0;
     }
-    if (inst.showEnd) return;
+    if (inst.showEnd) return;                  // 组件拿到 is_end: 真到底
     var cur = (inst.list && inst.list.length) || 0;
-    if (cur !== pumpLastLen) { pumpLastLen = cur; pumpStall = 0; }   // 列表有长进 → 复位
-    if (pumpStall >= 6) return;                                      // 连续扑空 → 收手(滚动会复位)
-    var trig = null;
-    try { trig = inst.continueTrigger; } catch (e) {}
-    if (!trig || trig.isConnected === false) return;
-    var rc = null;
-    try { rc = trig.getBoundingClientRect(); } catch (e) { return; }
+    var off = "";
+    try { off = String(inst.paginationStr || ""); } catch (e) {}
+    if (cur !== pumpLastLen || off !== pumpLastOff) {
+      pumpLastLen = cur; pumpLastOff = off;
+      pumpStall = 0; pumpRetryAt = 0;          // 列表或游标有前进 → 复位
+    }
     var vh = window.innerHeight || document.documentElement.clientHeight || 0;
-    if (!(rc.top < vh + 500)) return;      // 哨兵还在屏幕外 → 用户没滚到底, 不代劳
+    if (!pumpAtBottom(inst, vh)) return;       // 还没滚到评论区底部 → 不代劳
     pumpBusy = true;
     pumpBegin = now;
-    var before = cur;
+    var before = cur, off0 = off;
     var done = function () {
       // getList 可能同步返回、评论却稍后才追加; 等一拍再数, 避免把成功当扑空。
       setTimeout(function () {
         pumpBusy = false;
         var after = (inst.list && inst.list.length) || 0;
-        if (after > before) { pumpStall = 0; try { hint(); } catch (e) {} }
-        else pumpStall++;
+        var off1 = "";
+        try { off1 = String(inst.paginationStr || ""); } catch (e) {}
+        // 游标前进同样算进展: 热排分页会吐整页重复(loadedID 全命中 → list 不涨),
+        // 但 next_offset 在走 —— 继续翻才能拿到后面的新评论。
+        if (after > before || off1 !== off0) {
+          pumpStall = 0; pumpRetryAt = 0;
+          try { hint(); } catch (e) {}
+        } else {
+          pumpStall++;
+          pumpRetryAt = Date.now() + Math.min(15000, 900 * pumpStall);
+        }
       }, 320);
     };
     try { Promise.resolve(inst.getList()).then(done, done); }
@@ -701,6 +736,14 @@
       if (!hidMain) return;
       try { wakePump(); } catch (e) {}
     }, { passive: true, capture: true });
+  } catch (e) {}
+  /* 切回这个标签/窗口也从"扑空退避"里立刻恢复(隐藏时定时器与滚动都被系统节流)。 */
+  try {
+    document.addEventListener("visibilitychange", function () {
+      if (!hidMain || document.visibilityState === "hidden") return;
+      pumpStall = 0; pumpRetryAt = 0;
+      try { setTimeout(pump, 120); } catch (e) {}
+    });
   } catch (e) {}
 
   /* 评论区最上方那一行: 「评论筛选：已屏蔽 N 条评论」+ 显示/隐藏开关 */
@@ -731,7 +774,7 @@
       bt.addEventListener("click", function () {
         showBlocked = !showBlocked;
         try { localStorage.setItem(BLK_KEY, showBlocked ? "1" : "0"); } catch (e) {}
-        pumpStall = 0;
+        pumpStall = 0; pumpRetryAt = 0;
         try { sweep(); } catch (e) {}
         syncBar();
       });
@@ -769,8 +812,8 @@
       TXTASKED = Object.create(null);
       TXT_N = 0;
       hidMain = 0; hid = 0;
-      BLK_HOSTS = []; pumpStall = 0; pumpLastLen = -1;
-      pumpBusy = false; pumpBegin = 0; pumpHoldAt = 0; pumpWakeAt = 0;
+      BLK_HOSTS = []; pumpStall = 0; pumpLastLen = -1; pumpLastOff = "";
+      pumpBusy = false; pumpBegin = 0; pumpHoldAt = 0; pumpWakeAt = 0; pumpRetryAt = 0;
     } catch (e) {}
   }
 

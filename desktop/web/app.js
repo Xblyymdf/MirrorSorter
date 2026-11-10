@@ -983,7 +983,7 @@
         p.push("offset=" + S.offset, "limit=50");
         d = await api((S.q ? "/api/search" : "/api/feed") + "?" + p.join("&"));
       }
-      if (stale()) return;                      // 过期响应：丢弃，别往已经变了的界面上追加
+      if (stale()) return null;                 // 过期响应：丢弃，别往已经变了的界面上追加
       if (Number.isInteger(d.gen)) S.gen = d.gen;
       const items = d.items || d.list || [];
       // 空响应 = 池子正在补（正常等待态）。两条铁律：
@@ -1017,7 +1017,7 @@
         }
         const waitMs = S.refillTries > 12 ? 1500 : (d.building ? 700 : 300);
         setTimeout(() => { S.waiting = false; loadFeed(false); }, waitMs);
-        return;
+        return d;
       }
       S.refillTries = 0;
       S.waiting = false;
@@ -1034,6 +1034,7 @@
     // 一次只取一页就断链，快速滑动时余量永远补不满（改前就是这个问题）
     ensureBuffer();
     loadStatus();
+    return d;
   }
   // 作废在途的信息流请求，然后立刻重取一屏。
   // 必须这么做：切换筛选/取消筛选/清空信息池时，如果正好有一次预取在飞，
@@ -1427,35 +1428,86 @@
 
   // 「刷新」= 重读**当前所在的视图**，绝不把用户拽回信息流。
   // 信息流上还要换一池新的：先立刻返回当前内容（不白屏），新一代落地后自动换上。
+  let refreshBusy = false;
   async function refreshFeed() {
     if (S.view === "msg") { renderMsgPane(); loadMessages(); return; }
     if (S.view === "live") { loadLive(true); loadStatus(); return; }
     if (S.view === "settings") { loadSettings(); loadBlacklist(); loadAccount(); loadStatus(); refreshFloatBall(); return; }
     if (S.view !== "feed") { S.offset = 0; S.done = false; await loadFeed(false); loadStatus(); return; }
-    // 信息流：立刻换一屏 —— 不等后台重建（全量要 10-30 秒，旧实现就是在这儿干等）。
-    const gen0 = S.gen;
-    S.reqGen++;                     // 在途的预取不要再来追加旧参数的内容
-    S.loading = false;
-    S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0;
-    $("#btnRefresh").classList.add("busy");
-    await loadFeed(true);
-    loadStatus();
-    $("#btnRefresh").classList.remove("busy");
-    // 后台那批新内容落地后再补一次：插到最前面（不是整体替换），滚动位置由 insertFresh 补偿，不跳
-    for (let i = 0; i < 5; i++) {
-      await new Promise((r) => setTimeout(r, 1500));
-      if (S.view !== "feed") return;
-      if (S.gen !== gen0) { if (await insertFresh()) loadStatus(); return; }
+    if (refreshBusy || resumeBusy) return;   // 合并重复触发(托盘连点/单实例唤醒会多叫几次)
+    refreshBusy = true;
+    try {
+      // 信息流：立刻换一屏 —— 不等后台重建（全量要 10-30 秒，旧实现就是在这儿干等）。
+      const gen0 = S.gen;
+      S.reqGen++;                     // 在途的预取不要再来追加旧参数的内容
+      S.loading = false;
+      S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0;
+      $("#btnRefresh").classList.add("busy");
+      await loadFeed(true);
+      loadStatus();
+      $("#btnRefresh").classList.remove("busy");
+      // 后台那批新内容落地后再补一次：插到最前面（不是整体替换），滚动位置由 insertFresh 补偿，不跳
+      for (let i = 0; i < 5; i++) {
+        await new Promise((r) => setTimeout(r, 1500));
+        if (S.view !== "feed") return;
+        if (S.gen !== gen0) { if (await insertFresh()) loadStatus(); return; }
+      }
+    } finally {
+      refreshBusy = false;
+      $("#btnRefresh").classList.remove("busy");
+    }
+  }
+  // 从托盘/后台回到前台(v0.4.54): 隐藏时后端已经换过一批(feed_rotate), 这里只把**这一批**
+  // 一次性读上屏 —— 绝不再踢一次构建。旧实现走 refreshFeed() 的 refresh=1, 后端会多起
+  // 一轮构建, 落地后 insertFresh 又换一次 → 用户看到"刷新了不止一次"。
+  let resumeBusy = false;
+  async function resumeFeed() {
+    if (S.view !== "feed" || resumeBusy || refreshBusy) return;
+    resumeBusy = true;
+    try {
+      const gen0 = S.gen;
+      S.reqGen++; S.loading = false;
+      S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0;
+      $("#btnRefresh").classList.add("busy");
+      const d = await loadFeed(false);
+      loadStatus();
+      $("#btnRefresh").classList.remove("busy");
+      if (!d || !d.building) return;
+      // 隐藏期间那一轮换批还没落地(用户很快又打开) → 等它落地后整体重读一次。
+      // 只等一轮、不再踢构建; 等不到就保持当前这屏(滚动时自然会续上)。
+      // 注意不能拿 S.gen 当信号: 它只在 loadFeed 里更新, 不重读永远不变 —— 要问 /api/status。
+      for (let i = 0; i < 20; i++) {
+        await new Promise((r) => setTimeout(r, 500));
+        if (S.view !== "feed") return;
+        let st = null;
+        try { st = await api("/api/status"); } catch (e) {}
+        if (!st || typeof st.building !== "boolean") break;
+        if (st.building) continue;
+        if (!Number.isInteger(st.gen) || st.gen === gen0) break;   // 构建结束但没换到新内容
+        S.reqGen++; S.loading = false;
+        S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0;
+        await loadFeed(false);
+        loadStatus();
+        return;
+      }
+    } finally {
+      resumeBusy = false;
+      $("#btnRefresh").classList.remove("busy");
     }
   }
   $("#btnRefresh").onclick = refreshFeed;
-  // 桌面壳从托盘回来时调这个(壳里执行 JS): 走与顶栏刷新完全同一条路 —— 立刻换一屏,
-  // 后台那批新内容落地后再插到最前面。只在信息流页生效, 用户在设置/收藏页时不打断他。
-  window.__msxRefreshFeed = function () {
-    try { if (S.view === "feed") refreshFeed(); } catch (e) {}
+  // 桌面壳从托盘回来时调这个(壳里执行 JS):
+  //   'resume' = 从隐藏回来 → 只读隐藏期间已经换好的一批(不踢新构建, 只变一次);
+  //   'rotate' = 窗口本来就开着、用户点托盘「换一批」→ 走顶栏刷新同一条路。
+  // 只在信息流页生效, 用户在设置/收藏页时不打断他。
+  window.__msxRefreshFeed = function (mode) {
+    try {
+      if (S.view !== "feed") return true;
+      if (mode === "resume") resumeFeed();
+      else refreshFeed();
+    } catch (e) {}
     return true;
   };
-  // 状态卡收放（原来收放的是顶栏那条状态行，现在它成了左栏的卡片）
   $("#metaToggle").onclick = () => {
     prefs.statOpen = !(prefs.statOpen !== false);
     savePrefs();

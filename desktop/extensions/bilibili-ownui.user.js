@@ -474,11 +474,17 @@
     if (!qs("#msx-ownui-right-style")) {
       var rs = document.createElement("style");
       rs.id = "msx-ownui-right-style";
+      /* v0.4.54: 原生「视频选集」(.rcmd-tab > .video-pod) 必须留着 —— 它是多 P 视频
+         唯一的分集入口。旧规则把 .right-container-inner 的整块子节点都藏掉, 选集跟着
+         推荐一起消失(用户报"缺少选集的 UI")。现在放行 .rcmd-tab, 只藏它里面的推荐等
+         兄弟节点; 没有选集的页面 .rcmd-tab 整个再藏掉, 不留空档。 */
       rs.textContent =
         ".right-container>*:not(.right-container-inner):not(.up-panel-container):not(.teleport):not([data-msx-own=\"1\"]),"
         + "#right-container>*:not(.right-container-inner):not(.up-panel-container):not(.teleport):not([data-msx-own=\"1\"]),"
-        + ".right-container-inner>*:not(.up-panel-container):not(.teleport):not([data-msx-own=\"1\"])"
-        + "{display:none!important}";
+        + ".right-container-inner>*:not(.up-panel-container):not(.teleport):not(.rcmd-tab):not(.video-pod):not([data-msx-own=\"1\"]),"
+        + ".rcmd-tab>*:not(.video-pod):not(.teleport)"
+        + "{display:none!important}"
+        + ".rcmd-tab:not(:has(.video-pod)){display:none!important}";
       (document.head || document.documentElement).appendChild(rs);
       S.styles.push(rs);
     }

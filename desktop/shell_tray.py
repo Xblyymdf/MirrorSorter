@@ -183,10 +183,13 @@ class Tray:
             form.Hide()
         except Exception:
             pass
-        self._hidden = True
+        with self._lock:
+            self._hidden = True
 
     def hide_window(self):
         """缩进托盘 + 立刻让后端换一批(下次打开不是同一屏)。"""
+        with self._lock:
+            self._hidden = True
         self._ui(self._hide_silent)
         self._tip_once()
         self._rotate()
@@ -194,10 +197,15 @@ class Tray:
     def show_window(self, refresh=None):
         """从托盘回到前台。
 
-        refresh=None: 只有"本来藏着"才换一屏(用户刚点了「换一批」以外的入口);
-        refresh=True : 一定要换一屏(托盘菜单「换一批信息流」)。
+        refresh=None: 从隐藏回来 → 只把隐藏期间已经换好的一批读上屏(一次刷新);
+        refresh=True : 托盘菜单「换一批信息流」—— 窗口本来开着才另起一轮换批。
         """
-        was_hidden = self._hidden
+        # 隐藏态必须**在这里**原子地翻回可见: 托盘连点、单实例唤醒、冷启动补唤醒
+        # 可能同时叫好几次 show_window; 旧实现读 _hidden 与 UI 线程里写 False 之间
+        # 有窗口, 每次都会各自触发一次 __msxRefreshFeed → "刷新了不止一次"。
+        with self._lock:
+            was_hidden = self._hidden
+            self._hidden = False
 
         def go():
             form = self._form
@@ -212,13 +220,15 @@ class Tray:
                 form.BringToFront()
             except Exception:
                 pass
-            self._hidden = False
         self._ui(go)
         do_refresh = (refresh is True) or (refresh is None and was_hidden)
-        threading.Thread(target=self._after_show, args=(do_refresh,),
+        # 从隐藏回来用 resume: 隐藏时 feed_rotate 已经换好一批, 再走 refresh=1 会多起
+        # 一轮构建、落地后又插一次 —— 那就是用户看到的"刷新不止一次"。
+        mode = "rotate" if (refresh is True and not was_hidden) else "resume"
+        threading.Thread(target=self._after_show, args=(do_refresh, mode),
                          daemon=True, name="msx-tray-show").start()
 
-    def _after_show(self, do_refresh):
+    def _after_show(self, do_refresh, mode="resume"):
         """显示之后补两件事(都在后台线程, 不卡 UI):
 
         ① 控件补呈现 —— 窗口隐藏久了, WebView2 的合成器会停, 直接 Show 可能是一片旧画面;
@@ -239,8 +249,10 @@ class Tray:
             pass
         if do_refresh and tid == 0:             # 0 号才是信息流(网页标签别去动)
             try:
-                pages.exec_js(0, "window.__msxRefreshFeed && window.__msxRefreshFeed()",
-                              timeout=4.0)
+                js = ("window.__msxRefreshFeed && window.__msxRefreshFeed('resume')"
+                      if mode == "resume" else
+                      "window.__msxRefreshFeed && window.__msxRefreshFeed('rotate')")
+                pages.exec_js(0, js, timeout=4.0)
             except Exception:
                 pass
 
