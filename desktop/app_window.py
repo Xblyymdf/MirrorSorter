@@ -545,13 +545,16 @@ class ShellApi:
         mgr.open(tab, pages)
 
     def tab_new(self, kind="browser"):
-        """标签栏「+」新建菜单: browser=搜索引擎首页, feed=副信息流。
+        """标签栏「+」新建菜单: browser=本机「阅读起始页」, feed=副信息流。
         两者都可关闭; 0 号信息流仍是固定首页。"""
         kind = str(kind or "").strip()
         if kind not in ("browser", "feed"):
             return "bad-kind"
         if kind == "browser":
-            url, title = search_engine_home()
+            # v0.4.59: 新标签页 = 阅读起始页(今日简报 + 常看来源 + 最近收藏), 不再直接落到
+            # 搜索引擎首页; 起始页里的搜索框仍按设置里的搜索引擎提交。壳还没 attach 时回退旧行为。
+            base = (self._app_url or "").rstrip("/")
+            url, title = (base + "/start", "新标签页") if base else search_engine_home()
         else:
             url, title = self._app_url, "副信息流"
         with self._lock:
@@ -565,7 +568,7 @@ class ShellApi:
         return "ok"
 
     def open_startup_browser(self):
-        """设置「启动时打开浏览器」= 开启 → 窗口就绪后开一个搜索引擎首页标签。
+        """设置「启动时打开浏览器」= 开启 → 窗口就绪后开一个阅读起始页标签。
         由 gui_ready 延迟调用(不能更早: 新控件要借 0 号控件的 WebView2 数据目录)。"""
         try:
             if app.sget("ui_browser_on_start") != "1":
@@ -734,13 +737,17 @@ class ShellApi:
 
     def active_page(self):
         """当前激活标签页的网址/标题/是否固定首页(收藏栏与 ☆ 按钮用)。
-        信息流固定页是本地服务, 网址对外一律视为空。"""
+        信息流固定页是本地服务: url 给出本机服务地址(可复制到系统浏览器打开),
+        pinned 仍为 True, 调用方据此知道它不是外部网页。"""
         with self._lock:
             t = next((x for x in self._tabs if x["id"] == self._active), None)
             if t is None:
                 return {"id": None, "url": "", "title": "", "pinned": True}
             pinned = bool(t.get("pinned"))
-            url = "" if pinned else (self._live_url if self._live_id == t["id"] else "")
+            if pinned:
+                url = str(self._app_url or t.get("url") or "")
+            else:
+                url = self._live_url if self._live_id == t["id"] else ""
             return {"id": t["id"], "url": url,
                     "title": str(t.get("title") or ""), "pinned": pinned}
 
@@ -1100,7 +1107,7 @@ class ShellApi:
     def bind_navbar(self, update_fn):
         """注入导航工具栏重绘回调(shell_navbar.install_navbar 的返回值)。"""
         self._navbar_update = update_fn
-        self._push_nav("", False, False)   # 初值: 首页是本地服务, 地址栏留空
+        self._push_nav(self._app_url or "", False, False)   # 初值: 显示本机服务地址(可复制到浏览器)
 
     def _on_nav(self, tab_key, url, can_back, can_fwd):
         """控件池的导航状态回调(HistoryChanged/SourceChanged/push_nav)。
@@ -1111,8 +1118,9 @@ class ShellApi:
             pinned = next((x["pinned"] for x in self._tabs if x["id"] == active), True)
         if tab_key != active:
             return
-        # 信息流是本地服务(127.0.0.1), 网址没有意义 —— 地址栏留空(用户要求)
-        u = "" if pinned else str(url or "")
+        # 信息流是本地服务(127.0.0.1): 地址栏给出本机服务地址(用户要求, 方便复制到系统浏览器打开);
+        # 其它标签照旧显示实际网址; 首页只允许本地导航(shell_pages.guard_home_nav 兜底)。
+        u = (str(self._app_url or url or "") if pinned else str(url or ""))
         with self._lock:
             self._live_id = tab_key
             self._live_url = u

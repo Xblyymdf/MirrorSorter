@@ -1,4 +1,4 @@
-/* 新版界面逻辑 · 左栏结构（导航 / 内容源 / 左下角个人+设置）+ 全屏设置视图
+/* 新版界面逻辑 │ 左栏结构（导航 / 内容源 / 左下角个人+设置）+ 全屏设置视图
    全部走真实后端 API（与旧版共用同一个 app.py 与同一份 data.db） */
 (function () {
   "use strict";
@@ -16,6 +16,65 @@
     if (card) card.classList.add("text");
     if (img && img.parentNode) img.parentNode.removeChild(img);
   };
+
+  // v0.4.65: 封面只在实际进入视口时才挂 src；离屏卡片只保留 16:9 占位框。
+  // 不能用原生 loading=lazy 顶替：WebView2 会提前拉视口外一大段图，几百张封面
+  // 一起加载/解码，从设置返回信息流时就会卡一下。这里让 IntersectionObserver
+  // 盯着所有 img[data-src]，进入视口才赋值；看不见的封面暂缓渲染。
+  const lazyCovers = new WeakSet();
+  let lazyCoverIO = null;
+  if ("IntersectionObserver" in window) {
+    lazyCoverIO = new IntersectionObserver(function (entries, obs) {
+      entries.forEach(function (en) {
+        if (!en.isIntersecting) return;
+        const img = en.target;
+        obs.unobserve(img);
+        lazyCovers.delete(img);
+        lazyCoverLoad(img);
+      });
+    }, { root: null, rootMargin: "0px", threshold: 0.01 });
+  }
+  function lazyCoverLoad(img) {
+    if (!img || img.getAttribute("src")) return;
+    const src = img.getAttribute("data-src");
+    if (src) img.src = src;
+  }
+  function watchLazyCovers(root) {
+    if (!root) return;
+    let imgs = [];
+    if (root.nodeType === 1 && root.matches && root.matches("img[data-src]")) imgs.push(root);
+    if (root.querySelectorAll) imgs = imgs.concat(Array.prototype.slice.call(root.querySelectorAll("img[data-src]:not([src])")));
+    imgs.forEach(function (img) {
+      if (lazyCovers.has(img)) return;
+      if (!lazyCoverIO) { lazyCoverLoad(img); return; }   // 没有 IO 的旧 WebView：全加载，保底能看
+      lazyCovers.add(img);
+      lazyCoverIO.observe(img);
+    });
+  }
+  function unwatchLazyCovers(root) {
+    if (!root || !lazyCoverIO) return;
+    const imgs = [];
+    if (root.nodeType === 1 && root.matches && root.matches("img[data-src]")) imgs.push(root);
+    if (root.querySelectorAll) Array.prototype.push.apply(imgs, root.querySelectorAll("img[data-src]"));
+    imgs.forEach(function (img) { lazyCovers.delete(img); lazyCoverIO.unobserve(img); });
+  }
+  function bindLazyCoverRoot(sel) {
+    const root = $(sel);
+    if (!root || !window.MutationObserver) return;
+    watchLazyCovers(root);
+    new MutationObserver(function (muts) {
+      muts.forEach(function (m) {
+        Array.prototype.forEach.call(m.addedNodes, function (n) {
+          if (n.nodeType === 1) watchLazyCovers(n);
+        });
+        Array.prototype.forEach.call(m.removedNodes, function (n) {
+          if (n.nodeType === 1) unwatchLazyCovers(n);
+        });
+      });
+    }).observe(root, { childList: true, subtree: true });
+  }
+  bindLazyCoverRoot("#list");
+  bindLazyCoverRoot("#liveBody");
 
   async function api(path, opt) {
     const o = Object.assign({ headers: { "Content-Type": "application/json" } }, opt || {});
@@ -82,6 +141,16 @@
     const a = rgbTriple(hexA), b = rgbTriple(hexB);
     if (!a || !b) return hexA;
     return "#" + a.map((v, i) => Math.round(v * (1 - t) + b[i] * t).toString(16).padStart(2, "0")).join("");
+  }
+  // 信号色上的字：终末地的黄底只写墨字。用户自选强调色时按对比度在墨/纸之间取更清楚的一边。
+  function accentOn(hex) {
+    const t = rgbTriple(hex);
+    if (!t) return "#161616";
+    const f = (v) => { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    const lum = 0.2126 * f(t[0]) + 0.7152 * f(t[1]) + 0.0722 * f(t[2]);
+    const cInk = (lum + 0.05) / (0.0095 + 0.05);
+    const cPaper = (0.90 + 0.05) / (lum + 0.05);
+    return cInk >= cPaper ? "#161616" : "#f4f4f2";
   }
   /* ---------- 链接跳转统一出口（和旧版 openExternal 走同一条路） ----------
      桌面壳(pywebview)里交给壳：open_in_app → 按「信息以新窗口形式打开」开悬浮窗，
@@ -264,7 +333,7 @@
 
 
   /* ================= 自动更新  /* ================= 自动更新（仅 Windows 桌面版 exe） ================= */
-  let updBusy = false, updTimer = null;
+  let updBusy = false, updTimer = null, updAutoTried = false;
   function updSize(n) {
     n = Number(n) || 0;
     if (n >= 1048576) return (n / 1048576).toFixed(1) + " MB";
@@ -274,12 +343,25 @@
   function updStopPoll() { if (updTimer) { clearInterval(updTimer); updTimer = null; } }
   function updBody(html) { const b = $("#modal .mbody"); if (b) b.innerHTML = html; }
 
-  async function updCheck() {
+  // 左栏「检测更新」入口上的红点: 发现新版本时常亮, 更新/手动检查无新版时消失
+  function updDot(on) {
+    const btn = $("#btnCheckUpdate");
+    if (!btn || typeof btn.querySelector !== "function") return;
+    let d = btn.querySelector(".updDot");
+    if (on && !d) {
+      d = document.createElement("span");
+      d.className = "updDot";
+      d.title = "有可用更新";
+      btn.appendChild(d);
+    } else if (!on && d) d.remove();
+  }
+  async function updCheck(opts) {
+    const auto = !!(opts && opts.auto);   // 启动时静默检查: 没更新/失败都不弹窗
     if (updBusy) return;
     updBusy = true;
     const btn = $("#btnCheckUpdate");
     if (btn) btn.disabled = true;
-    openModal("检测更新", "<p>正在检查程序与模型更新…</p>", []);
+    if (!auto) openModal("检测更新", "<p>正在检查程序与模型更新…</p>", []);
     let exe = null, mdl = null;
     const errs = [];
     try {
@@ -296,7 +378,10 @@
     if (btn) btn.disabled = false;
     const hasExe = !!(exe && exe.has_update);
     const hasMdl = !!(mdl && mdl.has_update);
+    if (hasExe || hasMdl) updDot(true);
+    if (auto && !hasExe && !hasMdl) return;   // 启动自检: 没有更新就安静退场
     if (!hasExe && !hasMdl) {
+      updDot(false);
       if (!exe && !mdl) {
         openModal("检测更新", "<p>检查更新失败。</p>" +
           (errs.length ? '<p class="tip">' + esc(errs.join("；")) + "</p>" : ""),
@@ -385,6 +470,7 @@
         if (rr !== "ok") { fail(String(rr || "安装失败").replace(/^err:/, "")); return; }
         updBody("<p>更新已就绪，正在重启…</p>" +
           '<p class="tip">如果没有自动打开，请手动双击程序。</p>');
+        updDot(false);
         updBusy = false;
       } catch (e) {
         fail(String(e));
@@ -410,7 +496,7 @@
         if (fill) fill.style.width = pct + "%";
         if (p) p.textContent = total ? pct + "%" : "下载中";
         if (b) b.textContent = updSize(got) + (total ? " / " + updSize(total) : "") +
-          (st.file ? " · " + st.file : "");
+          (st.file ? " │ " + st.file : "");
       };
       let settled = false;
       const done = (ok, msg) => {
@@ -462,7 +548,14 @@
         const btn = $("#btnCheckUpdate");
         if (btn && info && info.self_update) {
           btn.hidden = false;
-          btn.onclick = updCheck;
+          btn.onclick = function () { updCheck(); };
+          // 每次打开软件只自动检查一次: 有新版 → 弹「发现更新」并给按钮加红点
+          if (!updAutoTried) {
+            updAutoTried = true;
+            if (typeof setTimeout === "function") {
+              setTimeout(function () { updCheck({ auto: true }); }, 1500);
+            }
+          }
         }
         // 后台自启 / 关闭到托盘只有 Windows 桌面壳做得到: 浏览器打开或安卓上不显示这两行,
         // 否则用户点了没反应(比没有这个开关更让人困惑)。
@@ -483,27 +576,74 @@
     if (key) api("/api/click", { method: "POST", body: JSON.stringify({ key: key }) }).catch(function () {});
     if (url) openExternal(url, title);
   }
+  // v0.4.67: 阅读面板停用；卡片任意空白/标题/封面点击都直接打开原文（内置浏览器标签或壳的新窗口）。
+  function openCardItem(card) {
+    if (!card) return;
+    const key = card.dataset.key || "";
+    const tt = card.querySelector("h3 .t");
+    if (key) markRead(key);
+    closeCardMore();
+    openItem(key, card.dataset.url || "", tt ? tt.textContent : "");
+  }
 
   /* ================= 界面偏好 ================= */
   const PREF_KEY = "ms-new-prefs";
   const prefs = Object.assign(
-    { theme: "dark", accent: "#fb7299", layout: "single", cover: "m",
+    { theme: "dark", accent: "#FFFA00", layout: "single", cover: "xl",
       leftW: 238, rightW: 235, le: false, re: false,
-      bgHex: "", bgDepth: 0, font: "small", reason: "hide", statOpen: true,
+      bgHex: "", bgDepth: 0, font: "medium", reason: "hide", statOpen: true,
+      // v0.4.71 信息流背景（水晶硬盘阵列）：透明度 % / 起伏度 %（v0.4.87 用户要求：默认透明度 10、起伏 100）
+      bgOpacity: 10, bgWave: 100,
       // 信息来源是否跟随强调色(用户要求, 默认关闭): "1" 时 B站/贴吧/小黑盒/直播 的来源标识
       // 统一走 --accent-ink, 关着就各用各的品牌色。存成字符串, 和 seg 按钮的 data-srcacc 对齐。
       srcacc: "0",
     // 聊天里改设置前的思考强度: off / low / mid / high(默认中)
-    effort: "mid" },
+    effort: "mid",
+    // v0.4.59 阅读优先布局(默认) / 经典三栏; AI 抽屉默认收起; 专注模式; 侧栏浮层展开态
+    ui: "reader", aiOpen: false, railOpen: false, focus: false },
     JSON.parse(localStorage.getItem(PREF_KEY) || "{}")
   );
+  // 阅读优先 = 56px 图标轨 + 无边框阅读流 + AI 抽屉; "classic" 回到原三栏工作台(灰度开关)
+  function readerUI() { return prefs.ui !== "classic"; }
   const savePrefs = () => localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+  // v0.4.60 终末地风格重置：旧版的默认粉统一迁到「信号黄」。只动仍停留在旧默认值的存档
+  // （用户自己挑的颜色与自定义色保留）；不在这里创建 PREF_KEY —— 首次启动还要从服务端恢复主题。
+  if (!localStorage.getItem("ms-new-prefs-ef")) {
+    try {
+      if (localStorage.getItem(PREF_KEY) && prefs.accent === "#fb7299") {
+        prefs.accent = "#FFFA00";
+        localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+      }
+      localStorage.setItem("ms-new-prefs-ef", "1");
+    } catch (e) {}
+  }
   // 推荐理由默认关闭（用户要求）。只改默认值对老存档没用 —— 存档里明明写着 "show"，
   // 所以做一次性迁移：这一版第一次跑起来就把它关掉并写回；之后用户自己改，跟着存档走。
   if (!localStorage.getItem("ms-new-prefs-reason-off")) {
     prefs.reason = "hide";
     try {
       localStorage.setItem("ms-new-prefs-reason-off", "1");
+      localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+    } catch (e) {}
+  }
+  // v0.4.73 背景改成参考图的斜向阶梯波浪后，旧默认 20% 起伏几乎看不出波浪：只把仍停在
+  // 20% 的老存档抬到新默认 75%，用户自己调过的值保留。
+  if (!localStorage.getItem("ms-new-prefs-bgwave-v2")) {
+    try {
+      if (prefs.bgWave === 20) prefs.bgWave = 75;
+      localStorage.setItem("ms-new-prefs-bgwave-v2", "1");
+      localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
+    } catch (e) {}
+  }
+  // v0.4.87(用户要求) 新默认值：背景起伏 100%、背景透明度 10%、封面特大、字体中。
+  // 只迁仍停在旧默认值的存档；用户自己调过的值保留；一次性标记。
+  if (!localStorage.getItem("ms-new-prefs-defaults-v3")) {
+    try {
+      if (prefs.bgWave === 75) prefs.bgWave = 100;
+      if (prefs.bgOpacity === 90) prefs.bgOpacity = 10;
+      if (prefs.cover === "m") prefs.cover = "xl";
+      if (prefs.font === "small") prefs.font = "medium";
+      localStorage.setItem("ms-new-prefs-defaults-v3", "1");
       localStorage.setItem(PREF_KEY, JSON.stringify(prefs));
     } catch (e) {}
   }
@@ -521,11 +661,13 @@
       }));
     } catch (e) {}
   }
-  const SEG_ROWS = [["#themeRow", "theme"], ["#layoutRow", "layout"], ["#coverRow", "cover"],
-                    ["#fontRow", "font"], ["#reasonRow", "reason"], ["#srcAccentRow", "srcacc"]];
+  const SEG_ROWS = [["#uiModeRow", "ui"], ["#themeRow", "theme"], ["#layoutRow", "layout"],
+                    ["#coverRow", "cover"], ["#fontRow", "font"], ["#reasonRow", "reason"],
+                    ["#srcAccentRow", "srcacc"]];
   const CUSTOM_ACCENT_KEY = "ms-new-custom-accent";
-  const ACCENTS = ["#fb7299", "#4a9eff", "#67c23a", "#a06bff", "#ff9f43", "#22c3c3", "#8a94a6", "#e8c341"];
-  // 背景颜色家族：空串 = 标准（蓝灰底）。选了颜色就整界面底色跟着它走，色相全程保持，深度只推明度。
+  // 终末地四档（黄 / 青柠 / 冰 / 琥珀）+ 四个数据工具备选；一支颜色只做填充，黄底写墨字。
+  const ACCENTS = ["#FFFA00", "#B8FF3D", "#7DE6FF", "#FFB31F", "#4A9EFF", "#67C23A", "#22C3C3", "#8A94A6"];
+  // 背景颜色家族：空串 = 标准（终末地纸白底）。选了颜色只作为纸面的轻微色相提示（低饱和），深度推明度。
   const BGS = [{ hex: "", name: "标准" }, { hex: "#f7f1e6", name: "米白" }, { hex: "#eaf5f6", name: "淡青" },
                { hex: "#ecf6ee", name: "淡绿" }, { hex: "#f3f0fa", name: "淡紫" }, { hex: "#f9eff3", name: "淡粉" }];
   const BG_CUSTOM_KEY = "ms-new-custom-bg";
@@ -561,11 +703,15 @@
   // 深度显示: 整数不带小数点(3), 半档保留一位(3.5)
   const fmtDepth = (d) => (Math.abs(d - Math.round(d)) < 1e-6
     ? String(Math.round(d)) : d.toFixed(1));
+  // 终末地配色（v0.4.60）：纸 / 墨 / 一支信号色。默认底色是中性暖灰纸（#f4f4f2），
+  // 深色是另一套完整的「墨面」（#191919 / #222），不是把浅色反相。自选背景色只当纸面的
+  // 轻微色相提示（低饱和）；深度 1..10 继续推明度，跨过 6 换深色主题。
   const bgHslAt = (depth) => {
     const t = (depth - 1) / 9;
     const c = hexToHsl(prefs.bgHex);
-    const h = c ? c.h : 220;
-    const s1 = c ? c.s : 44, s2 = c ? c.s : 18;
+    const h = c ? c.h : 60;
+    const s1 = c ? Math.min(14, Math.round(c.s * 0.22)) : 8;
+    const s2 = c ? Math.min(4, Math.round(c.s * 0.08)) : 0;
     return { h: h, s: Math.round(s1 + (s2 - s1) * t), t: t };
   };
   function applyBg() {
@@ -573,9 +719,25 @@
     const { h, s, t } = bgHslAt(bgDepthNow());
     const set = (k, a, b) => el.style.setProperty(k, "hsl(" + h + ", " + s + "%, " +
       (Math.round((a + (b - a) * t) * 10) / 10) + "%)");
-    set("--bg", 96, 7);      set("--panel", 100, 11);
-    set("--card", 100, 13);  set("--panel2", 93, 14);
-    set("--hover", 93, 14);  set("--line", 91, 19);
+    set("--bg", 95.3, 9.8); set("--panel", 100, 13.3);
+    set("--card", 100, 13.3); set("--panel2", 88.6, 17.5);
+    set("--hover", 91.5, 15.2); set("--line", 84.5, 20.8);
+  }
+  // v0.4.71 背景透明度 / 起伏度：透明度直接写 canvas 的 inline opacity（盖过 CSS 的主题默认值），
+  // 起伏度由背景模块每帧读 prefs.bgWave；改了就让背景立刻重绘一次。
+  function bgPct(v, d) { const n = parseInt(v, 10); return isFinite(n) ? Math.max(0, Math.min(100, n)) : d; }
+  function applyBgField() {
+    const cv = $("#bgField");
+    if (!cv) return;
+    cv.style.opacity = String(bgPct(prefs.bgOpacity, 10) / 100);
+    if (cv._msxBg && cv._msxBg.refresh) cv._msxBg.refresh();
+  }
+  // 色卡预览跟着同一套纸面取色，避免色卡和实际底色差一档。
+  function bgPreview(hex, t) {
+    const c = hexToHsl(hex);
+    if (!c) return hex;
+    const s1 = Math.min(14, Math.round(c.s * 0.22)), s2 = Math.min(4, Math.round(c.s * 0.08));
+    return hslToHex(c.h, Math.round(s1 + (s2 - s1) * t), Math.round((95.3 + (9.8 - 95.3) * t) * 10) / 10);
   }
   function renderBgRow() {
     const box = $("#bgRow");
@@ -588,23 +750,291 @@
     const customs = (() => { try { return JSON.parse(localStorage.getItem(BG_CUSTOM_KEY) || "[]"); } catch (e) { return []; } })();
     const all = BGS.concat((Array.isArray(customs) ? customs : []).map((c) => ({ hex: c, name: c })));
     box.innerHTML = all.map((x) => {
-      const preview = x.hex ? (() => { const c = hexToHsl(x.hex); return c ? hslToHex(c.h, c.s, Math.round(96 + (7 - 96) * ((depth - 1) / 9))) : x.hex; })() : "";
+      const preview = x.hex ? bgPreview(x.hex, (depth - 1) / 9) : "";
       return '<span class="sw ' + (prefs.bgHex === x.hex ? "on" : "") + '" data-hex="' + esc(x.hex) +
         '" title="' + esc(x.name) + '"' + (preview ? ' style="background:' + preview + '"' : "") + "></span>";
     }).join("");
   }
 
-  // 大图模式的列数要按**缩放后**的真实宽度算: 字体缩放走的是 CSS zoom, 媒体查询量不到这段宽度差,
-  // 于是纯 CSS 的 minmax(330px) 在「字体=中」时只排得下两列(用户报的那个 bug)。这里直接量宽度。
+  // 大图模式的列数按**缩放后**的真实宽度算：宽窗五列（每 8 条一组，上面 3 大、下面 5 小），
+  // 窄窗仍退回 3/2/1 列；分组只作用于信息流（历史/收藏保持五列等宽，不挂刷新）。
+  // 原来的「字体=中 → 只剩两列」问题靠 JS 量宽度解决，这里继续保留。
   function applyListCols() {
     const el = $("#list");
     if (!el) return;
-    if (prefs.layout !== "big") { el.style.gridTemplateColumns = ""; return; }
+    closeCardMore();       // 版式 / 列数变了：先把点开的小卡浮层收掉（位置是按旧标题算的）
+    clearActsStates();
+    if (prefs.layout !== "big") {
+      el.style.gridTemplateColumns = "";
+      el.classList.remove("g5");
+      syncGalleryGroups();
+      resyncActsAfterLayout();
+      return;
+    }
     const w = el.clientWidth || 0;
     if (!w) return;   // 列表可能正被设置页盖住(display:none), 量不到就别乱设
-    const n = w >= 640 ? 3 : w >= 420 ? 2 : 1;
-    el.style.gridTemplateColumns = "repeat(" + n + ",minmax(0,1fr))";
+    if (w >= 980) {
+      el.style.gridTemplateColumns = "repeat(15,minmax(0,1fr))";
+      el.classList.add("g5");
+    } else {
+      const n = w >= 640 ? 3 : w >= 420 ? 2 : 1;
+      el.style.gridTemplateColumns = "repeat(" + n + ",minmax(0,1fr))";
+      el.classList.remove("g5");
+    }
+    syncGalleryGroups();
+    resyncActsAfterLayout();
   }
+
+  // 画廊分组：每 8 条一组的头 3 条是大卡（g-top），后 5 条是小卡（g-bottom），
+  // 刷新按钮长在每组第 3 张大卡自己的顶部留白条里（分组右上角）。这里只改类名/挂按钮，
+  // 不改 #list 的直接子节点 —— 无限滚动、trim、预取、键盘选中都照旧。
+  function syncGalleryGroups() {
+    const list = $("#list");
+    if (!list) return;
+    const big = prefs.layout === "big";
+    const grouped = big && list.classList.contains("g5") && S.view === "feed";
+    list.classList.toggle("grouped", grouped);
+    const cards = Array.prototype.slice.call(list.querySelectorAll(".card"));
+    const targets = [];
+    let pos = 0;
+    cards.forEach((c) => {
+      const hadMore = c.classList.contains("more-open");
+      if (grouped && c.style.display !== "none") {
+        const wasBottom = c.classList.contains("g-bottom");
+        const top = (pos % 8) < 3;
+        c.classList.toggle("g-top", top);
+        c.classList.toggle("g-bottom", !top);
+        // 重排后换了位置（小卡变大卡 / 大卡变小卡）：把点开的浮层收掉（位置是按旧标题算的）
+        if (hadMore && wasBottom === top && c.classList.contains("more-open")) {
+          c.classList.remove("more-open");
+          const kb = c.querySelector(".cardKebab");
+          if (kb) kb.setAttribute("aria-expanded", "false");
+          clearCardSel(c);
+          syncActsCard(c);
+        }
+        const gid = String(Math.floor(pos / 8));
+        if (c.dataset.gid !== gid) c.dataset.gid = gid;
+        if (pos % 8 === 2) targets.push(c);
+        pos++;
+        return;
+      }
+      c.classList.remove("g-top", "g-bottom");
+      if (c.dataset.gid) delete c.dataset.gid;
+      // 不再是分组卡（退出五列画廊 / 隐藏卡）：浮层收掉，别留着 .more-open
+      if (hadMore) {
+        c.classList.remove("more-open");
+        const kb = c.querySelector(".cardKebab");
+        if (kb) kb.setAttribute("aria-expanded", "false");
+        clearCardSel(c);
+        syncActsCard(c);
+      }
+    });
+    // 对账：只保留目标卡上的刷新按钮；旧布局/隐藏卡上的残留清掉。
+    Array.prototype.forEach.call(list.querySelectorAll(".gRefresh"), (b) => {
+      if (!grouped || targets.indexOf(b.parentElement) < 0) b.remove();
+    });
+    if (!grouped) { fitAllActs(); return; }
+    targets.forEach((c) => {
+      if (c.querySelector(".gRefresh")) return;
+      const b = document.createElement("button");
+      b.type = "button";
+      b.className = "gRefresh";
+      b.dataset.act = "refreshGroup";
+      b.title = "刷新本组";
+      b.innerHTML = ic("refresh", "xs") + "刷新本组";
+      c.appendChild(b);
+    });
+    fitAllActs();
+  }
+
+  /* ---------- 竖式卡片动作条：锁原高，超出直接裁掉 ----------
+     CSS 不再用 :hover / :focus-within / .sel / .more-open 直接展开动作条，
+     而是统一看 .acts-open（由这里加、由这里收）。这样展开前能量到卡片原高，
+     展开时标题下压、简介隐藏，但卡片高度不变；超过原高的内容被 .acts-frozen 裁掉，
+     下面各行不会跟着跳动。 */
+  const ACTS_FINE = !!(window.matchMedia && window.matchMedia("(hover: hover) and (pointer: fine)").matches);
+  const ACTS_CLOSE_MS = 300;
+  const actsFreeze = new WeakMap();   // card -> { timer }
+  const ACTS_FIT_CACHE = new WeakMap(); // card -> 上次计算时的版式/宽度签名，避免重复量
+
+  // v0.4.64: 宽动作条（头条 / 双栏 / 画廊）右半边原来空着。这里按「自然宽度」把
+  // 次要按钮依次补进去，直到下一颗放不下为止；剩余按钮仍由「更多」展开。
+  // 五列画廊分组的卡（大卡 g-top / 小卡 g-bottom）改成 ⋮ 浮层后不参与补位：
+  // 补出来的 .fit-show 会和浮层的三列排布打架。
+  function fitActsCard(card) {
+    if (!card || !card.isConnected) return;
+    const acts = card.querySelector(".acts");
+    const list = card.parentElement;
+    if (!acts || !list || list.id !== "list") return;
+    const key = [
+      prefs.ui, prefs.layout, list.className || "",
+      card.classList.contains("hero") ? "h" : "",
+      card.classList.contains("g-top") ? "t" : "",
+      card.classList.contains("g-bottom") ? "b" : "",
+      Math.round(acts.clientWidth),
+    ].join("|");
+    if (ACTS_FIT_CACHE.get(card) === key) return;
+    ACTS_FIT_CACHE.set(card, key);
+    const items = Array.prototype.slice.call(acts.querySelectorAll(".moreItem"));
+    items.forEach((b) => b.classList.remove("fit-show"));
+    card.classList.remove("acts-all");
+    const kebabCard = list.classList.contains("big") && list.classList.contains("grouped") &&
+      (card.classList.contains("g-top") || card.classList.contains("g-bottom"));
+    const fullBar = card.classList.contains("hero") || list.classList.contains("big") || list.classList.contains("dual");
+    if (!readerUI() || !ACTS_FINE || !fullBar || kebabCard ||
+        card.classList.contains("dismissed") || card.style.display === "none") return;
+    if (!acts.clientWidth || !items.length) return;
+    const core = Array.prototype.slice.call(acts.querySelectorAll("button"))
+      .filter((b) => !b.classList.contains("moreItem"));
+    // 临时改成不伸缩、让候选按钮脱流，量的是字面宽度（不是被 flex 拉伸后的宽度）。
+    acts.classList.add("acts-measuring");
+    const prev = items.map((b) => ({ display: b.style.display, position: b.style.position, visibility: b.style.visibility, flex: b.style.flex }));
+    items.forEach((b) => {
+      b.style.display = "inline-flex"; b.style.position = "absolute";
+      b.style.visibility = "hidden"; b.style.flex = "none";
+    });
+    const itemWidths = items.map((b) => b.getBoundingClientRect().width);
+    items.forEach((b, i) => {
+      b.style.display = prev[i].display; b.style.position = prev[i].position;
+      b.style.visibility = prev[i].visibility; b.style.flex = prev[i].flex;
+    });
+    const coreWidths = core.map((b) => b.getBoundingClientRect().width);
+    acts.classList.remove("acts-measuring");
+    const cs = getComputedStyle(acts);
+    const gap = parseFloat(cs.columnGap) || parseFloat(cs.gap) || 0;
+    const avail = acts.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+    let used = coreWidths.reduce((a, b) => a + b, 0) + Math.max(0, core.length - 1) * gap;
+    let shown = 0;
+    for (let i = 0; i < items.length; i++) {
+      if (used + itemWidths[i] + gap > avail + 0.5) break;
+      items[i].classList.add("fit-show");
+      used += itemWidths[i] + gap;
+      shown++;
+    }
+    if (shown === items.length) card.classList.add("acts-all");
+  }
+  function fitAllActs() {
+    if (!readerUI()) return;
+    const list = $("#list");
+    if (!list || !list.clientWidth) return;
+    Array.prototype.forEach.call(list.querySelectorAll(".card"), fitActsCard);
+  }
+
+  function actsEligible(card) {
+    if (!ACTS_FINE || !card || !card.isConnected) return false;
+    if (!readerUI() || card.classList.contains("dismissed") || card.style.display === "none") return false;
+    const list = card.parentElement;
+    if (!list || list.id !== "list" || list.classList.contains("hidden") || !list.clientWidth) return false;
+    return card.classList.contains("hero") || list.classList.contains("big") || list.classList.contains("dual");
+  }
+  // v0.4.81: 五列画廊分组里每张卡（每组头 3 张大卡 g-top + 后 5 张小卡 g-bottom）的动作面板
+  // 都改成点标题右侧 ⋮ 唤出的浮层（.more-open），不再跟着悬停 / 选中自动摊开，也不参与锁高流程
+  // —— 浮层不占流，卡片高度不会变。
+  // v0.4.83(用户要求): 大卡（g-top）也一起从悬停动作条改成 ⋮ 浮层。
+  function isKebabCard(card) {
+    const list = card && card.parentElement;
+    return !!(list && list.id === "list" && list.classList.contains("big") &&
+      list.classList.contains("grouped") &&
+      (card.classList.contains("g-top") || card.classList.contains("g-bottom")));
+  }
+  function actsWant(card) {
+    if (isKebabCard(card)) return false;
+    return card.matches(":hover") || card.classList.contains("sel") ||
+           card.classList.contains("more-open") || card.contains(document.activeElement);
+  }
+  function releaseActsCard(card) {
+    const st = actsFreeze.get(card);
+    if (st && st.timer) clearTimeout(st.timer);
+    card.classList.remove("acts-open", "acts-frozen");
+    card.style.height = "";
+    actsFreeze.delete(card);
+  }
+  function syncActsCard(card) {
+    if (!card) return;
+    if (!actsEligible(card) || isKebabCard(card)) {
+      if (actsFreeze.has(card)) releaseActsCard(card);
+      else card.classList.remove("acts-open");
+      return;
+    }
+    const want = actsWant(card);
+    let st = actsFreeze.get(card);
+    if (want) {
+      if (st && st.timer) { clearTimeout(st.timer); st.timer = null; }
+      if (!st) {
+        // 必须用「本地 CSS 像素」的高度（getComputedStyle 的 used height）。
+        // body 可能带「字体大小」的 CSS zoom：getBoundingClientRect() 给的是放大后的可视高，
+        // 写回 style.height 后又被 zoom 放大一遍——连续悬停会把整行越撑越高（中/大字号）。
+        const ch = parseFloat(getComputedStyle(card).height);
+        const h = ch > 0 ? ch : (card.getBoundingClientRect().height / uiZoom());
+        card.style.height = h + "px";
+        card.classList.add("acts-frozen");
+        st = { timer: null };
+        actsFreeze.set(card, st);
+      }
+      card.classList.add("acts-open");
+    } else {
+      card.classList.remove("acts-open");
+      if (st) {
+        if (st.timer) clearTimeout(st.timer);
+        st.timer = setTimeout(() => {
+          const cur = actsFreeze.get(card);
+          if (!cur) return;
+          cur.timer = null;
+          if (!actsEligible(card) || actsWant(card)) return;
+          card.classList.remove("acts-frozen");
+          card.style.height = "";
+          actsFreeze.delete(card);
+        }, ACTS_CLOSE_MS);
+      }
+    }
+  }
+  function clearActsStates() {
+    const list = $("#list");
+    if (!list) return;
+    // v0.4.65: 开关设置时列表可能有几百张卡，别逐张遍历；只有开着/正在收动作条的卡才需要清状态。
+    list.querySelectorAll(".card.acts-open, .card.acts-frozen").forEach((card) => {
+      const st = actsFreeze.get(card);
+      if (st && st.timer) clearTimeout(st.timer);
+      card.classList.remove("acts-open", "acts-frozen");
+      card.style.height = "";
+      actsFreeze.delete(card);
+    });
+  }
+  function resyncActsAfterLayout() {
+    if (!ACTS_FINE) return;
+    const list = $("#list");
+    if (!list) return;
+    const active = document.activeElement && document.activeElement.closest ? document.activeElement.closest(".card") : null;
+    if (active && list.contains(active)) syncActsCard(active);
+    $$("#list .card.sel, #list .card.more-open").forEach((c) => syncActsCard(c));
+    const hovered = list.querySelector(".card:hover");
+    if (hovered) syncActsCard(hovered);
+  }
+  (function bindActsEvents() {
+    const list = $("#list");
+    if (!list || !ACTS_FINE) return;
+    const cardAt = (t) => (t && t.closest ? t.closest(".card") : null);
+    const soon = (fn) => { if (window.requestAnimationFrame) requestAnimationFrame(fn); else setTimeout(fn, 0); };
+    list.addEventListener("mouseover", (e) => {
+      const card = cardAt(e.target);
+      if (!card || (e.relatedTarget && card.contains(e.relatedTarget))) return;
+      syncActsCard(card);
+      soon(() => { if (card.isConnected) syncActsCard(card); });
+    });
+    list.addEventListener("mouseout", (e) => {
+      const card = cardAt(e.target);
+      if (!card || (e.relatedTarget && card.contains(e.relatedTarget))) return;
+      soon(() => { if (card.isConnected) syncActsCard(card); });
+    });
+    list.addEventListener("focusin", (e) => {
+      const card = cardAt(e.target);
+      if (card) syncActsCard(card);
+    });
+    list.addEventListener("focusout", (e) => {
+      const card = cardAt(e.target);
+      if (card) soon(() => { if (card.isConnected) syncActsCard(card); });
+    });
+  })();
 
   // 设置页/筛选页 v0.3.1.52 起固定单栏（原来按宽度算多列、还要在中间画一条竖线），
   // 列数不再需要 JS 量 —— 量列数的函数和那条竖线的样式一起删了。
@@ -617,33 +1047,57 @@
     const dark = bgDepthNow() >= 6;
     html.setAttribute("data-theme", dark ? "dark" : "light");
     html.style.setProperty("--accent", prefs.accent);
-    html.style.setProperty("--accent-soft", rgba(prefs.accent, dark ? 0.13 : 0.12));
-    html.style.setProperty("--accent-soft2", rgba(prefs.accent, dark ? 0.22 : 0.2));
-    // 强调色当「文字」/当「实底托白字」时都要够对比：深色提亮、浅色压暗，两套主题都过 4.5:1
-    html.style.setProperty("--accent-ink", dark ? mix(prefs.accent, "#ffffff", 0.22) : mix(prefs.accent, "#000000", 0.34));
-    html.style.setProperty("--accent-strong", dark ? mix(prefs.accent, "#0c0f13", 0.42) : mix(prefs.accent, "#000000", 0.28));
-    html.style.setProperty("--thumbW", ({ s: 110, m: 156, l: 200, xl: 260 }[prefs.cover] || 156) + "px");
+    // 终末地：一支信号色只做填充。--signal-on 是压在上面的字色（黄底墨字，按对比度算）；
+    // 旧的两个语义色（当文字 / 当实底）不再跟随强调色 —— 文字一律回到墨色，实底一律回到墨块。
+    html.style.setProperty("--signal", prefs.accent);
+    html.style.setProperty("--signal-on", accentOn(prefs.accent));
+    html.style.setProperty("--accent-soft", rgba(prefs.accent, dark ? 0.14 : 0.12));
+    html.style.setProperty("--accent-soft2", rgba(prefs.accent, dark ? 0.24 : 0.22));
+    html.style.setProperty("--accent-ink", "var(--fg)");
+    html.style.setProperty("--accent-strong", "#161616");
+    html.style.setProperty("--thumbW", ({ s: 110, m: 156, l: 200, xl: 260 }[prefs.cover] || 260) + "px");
     // 信息来源跟不跟强调色: 整个开关就一个根属性, 样式表里按 html[data-srcacc="1"] 覆盖
     html.setAttribute("data-srcacc", prefs.srcacc === "1" ? "1" : "0");
+    const reader = readerUI();
+    html.setAttribute("data-ui", reader ? "reader" : "classic");
     const shell = $("#shell");
     shell.classList.toggle("le", !!prefs.le);
     shell.classList.toggle("re", !!prefs.re);
     // 收起 = 栏宽收到 0（分割线落到屏幕边缘当边框线），无动画
     html.style.setProperty("--leftW", (prefs.le ? 0 : prefs.leftW) + "px");
     html.style.setProperty("--rightW", (prefs.re ? 0 : prefs.rightW) + "px");
-    const tl = $("#toggleLeft"), tr = $("#toggleRight");
-    tl.classList.toggle("collapsed", !!prefs.le);
-    tl.title = (prefs.le ? "展开" : "收起") + "左栏";
-    tl.setAttribute("aria-label", tl.title);
+    const tr = $("#toggleRight");
+    syncRailToggleLabel();
     tr.classList.toggle("collapsed", !!prefs.re);
     tr.title = (prefs.re ? "展开" : "收起") + "右栏";
     tr.setAttribute("aria-label", tr.title);
+    // 阅读优先：AI 抽屉 / 浮层侧栏 / 专注模式（都只是 body 上的类，经典三栏不挂）
+    document.body.classList.toggle("ai-open", reader && !!prefs.aiOpen);
+    document.body.classList.toggle("rail-open", reader && !!prefs.railOpen && !prefs.focus);
+    document.body.classList.toggle("focus-mode", reader && !!prefs.focus);
+    const siBox = $("#searchInput");
+    if (siBox) siBox.placeholder = reader ? "搜索，或直接说想看的（如：最近值得看的科技视频）" : "搜标题 / 作者 / 简介 / BV号…";
+    const bAiTop = $("#btnAiDrawer");
+    if (bAiTop) bAiTop.classList.toggle("on", reader && !!prefs.aiOpen);
     // 左栏「AI 聊天」不再点亮：它不是视图，右栏展开/收起本身就是反馈，
     // 和「信息流」同时高亮会看成两个选中项
     // 只改布局类，不能用 className 整体覆写（会把 hidden 等状态一起抹掉）
     const listEl = $("#list");
-    listEl.classList.remove("single", "dual", "big");
-    listEl.classList.add(prefs.layout);
+    // 阅读模式：舒适(single/dual) / 紧凑(compact) / 画廊(big)。旧存档的 single/dual 原样可用。
+    const lay = ({ single: "single", dual: "dual", compact: "compact", big: "big" })[prefs.layout] || "single";
+    listEl.classList.remove("single", "dual", "big", "compact");
+    listEl.classList.add(lay);
+    $$("#viewSwitch button").forEach((b) => {
+      const l = b.dataset.layout;
+      b.classList.toggle("on", l === "compact" ? lay === "compact" : l === "big" ? lay === "big" : (lay === "single" || lay === "dual"));
+    });
+    const fhEl = $("#feedHead"); if (fhEl) fhEl.dataset.layout = lay;
+    decorateStream();
+    syncFeedHead();
+    if (_lastUi !== prefs.ui) {
+      _lastUi = prefs.ui;
+      setTimeout(function () { syncListTabs(); syncFeedHead(); decorateStream(); }, 0);
+    }
     SEG_ROWS.forEach(([sel, key]) => {
       // 界面模式那一行显示的是「当前实际是深还是浅」——深度可能已经把它带过去了
       const val = key === "theme" ? (dark ? "dark" : "light") : prefs[key];
@@ -657,9 +1111,16 @@
       const d = parseFloat(prefs.bgDepth);
       sl.value = (d >= 1 && d <= 10) ? d : (prefs.theme === "light" ? 1 : 10);
       $("#bgDepthVal").textContent = (d >= 1 && d <= 10) ? fmtDepth(d)
-        : ("跟随模式 · " + (prefs.theme === "light" ? 1 : 10));
+        : ("跟随模式 │ " + (prefs.theme === "light" ? 1 : 10));
       paintRanges();   // 滑条填充段跟着值走
     }
+    const bo = $("#bgOpacity"), bw = $("#bgWave");
+    if (bo) bo.value = bgPct(prefs.bgOpacity, 10);
+    if ($("#bgOpacityVal")) $("#bgOpacityVal").textContent = bgPct(prefs.bgOpacity, 10) + "%";
+    if (bw) bw.value = bgPct(prefs.bgWave, 100);
+    if ($("#bgWaveVal")) $("#bgWaveVal").textContent = bgPct(prefs.bgWave, 100) + "%";
+    applyBgField();
+    if (bo) paintRanges();
     // 字体大小 = 整界面缩放。100vh 在 zoom 下会被乘大，布局高度要除回来
     // （否则全屏时界面比视口高一截，侧栏底部永远滚不到）
     const z = prefs.font === "medium" ? 1.15 : prefs.font === "large" ? 1.3 : 1;
@@ -700,9 +1161,11 @@
       method: "POST", headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ theme: {
         accent: prefs.accent, light: !dark, accent_id: prefs.accent,
-        bg: { bar: hslToHex(h, s, L(92, 3)), active: hslToHex(h, s, L(100, 11)),
-              hover: hslToHex(h, s, L(93, 15)), fgon: dark ? "#e8eaf0" : "#20242f",
-              fgoff: dark ? "#969eac" : "#5d6675", sep: dark ? "#343944" : "#dfe3ec" },
+        // 窗口壳（标签栏/导航栏）跟着纸/墨走：激活标签的底 = 页面纸面（--bg），
+        // 标签条再深一档；这样原生顶栏和网页顶栏连成一片，而不是蓝灰色贴在纸面上。
+        bg: { bar: hslToHex(h, s, L(90, 4)), active: hslToHex(h, s, L(95.3, 9.8)),
+              hover: hslToHex(h, s, L(92.5, 13.5)), fgon: dark ? "#ededed" : "#161616",
+              fgoff: dark ? "#a3a3a3" : "#5c5c5c", sep: dark ? "#353535" : hslToHex(h, s, L(84.5, 20.8)) },
       } }),
     }).catch(function () {});
   }
@@ -727,10 +1190,11 @@
   /* ================= 信息流 ================= */
   const S = { view: "feed", lastList: "feed", q: "", sort: "default", offset: 0, src: "",
               session: Math.random().toString(36).slice(2), liked: new Set(), cid: null,
+              savedOn: new Set(), laterOn: new Set(), savedKind: "fav", selKey: "",
               loading: false, done: false, waiting: false, ctx: null, gen: null, emptyMsg: "",
               // 后端说"一条来源都没配好"时为 true —— 空态据此换成"去配来源"的卡，
               // 而不是一直显示"正在准备内容…"（那种情况下后端根本没有东西可抓）
-              setupNeeded: false,
+              setupNeeded: false, failStreak: 0, pendingFeedReload: false,
               reqGen: 0 };
 
   // 直播卡片(v0.3.1.51)：字段语义和视频不同 —— views 是「人气」不是播放量，没有时长/弹幕/评论，
@@ -739,12 +1203,12 @@
     const url = it.url || "";
     const online = it.online != null ? it.online : it.views;
     const follow = it.following || it.src === "关注";
-    const stat = "人气 " + fmt(online) + (it.live_time ? " · 开播 " + ago(it.live_time) : "");
+    const stat = "人气 " + fmt(online) + (it.live_time ? " │ 开播 " + ago(it.live_time) : "");
     // 没封面就不画那个空图位(用户: 空图片显示太丑) —— 直播信息挪到正文那一列,
     // 卡片走文字帖那套排版(.card.text), 高度由文字撑。
     const thumb = it.cover
-      ? '<div class="thumb" data-act="open" title="进直播间">' +
-        '<img loading="lazy" referrerpolicy="no-referrer" src="' + esc(it.cover) + '" onerror="msImgFail(this)">' +
+      ? '<div class="thumb" style="--ph:' + hueOf(it.key || it.title || "") + '" data-act="open" title="进直播间">' +
+        '<img loading="lazy" decoding="async" referrerpolicy="no-referrer" data-src="' + esc(it.cover) + '" onload="this.classList.add(\'ok\')" onerror="msImgFail(this)">' +
         '<div class="dur live">直播中</div>' +
         '<div class="stats"><span>人气 ' + fmt(online) + "</span>" +
           (it.live_time ? "<span>开播 " + ago(it.live_time) + "</span>" : "") + "</div></div>"
@@ -761,10 +1225,10 @@
       // 同上: 大图模式作者落在标题下方(强调色)。直播卡片原来把作者/分类放在 .col 那行 meta 里,
       // 而大图模式会把整行 meta 藏掉、封面也不是缩略图那种角标结构 —— 分类跟着作者一起挪到这行。
       (it.cover ? '<div class="byline"><span class="au">' + esc(it.author || "主播") + "</span>" +
-        (it.tname ? '<span class="tn"> · ' + esc(it.tname) + "</span>" : "") + "</div>" : "") +
+        (it.tname ? '<span class="tn"> │ ' + esc(it.tname) + "</span>" : "") + "</div>" : "") +
       '<div class="media">' + thumb +
         '<div class="col"><div class="meta"><span class="au">' + esc(it.author || "主播") + "</span>" +
-          (it.tname ? " · " + esc(it.tname) : "") + "</div>" +
+          (it.tname ? " │ " + esc(it.tname) : "") + "</div>" +
         (it.cover ? "" : '<div class="meta">' + stat + "</div>") +
         (hasBody(it.desc) ? '<div class="desc">' + esc(it.desc) + "</div>" : "") +
       "</div></div>" +
@@ -773,18 +1237,23 @@
       (it.cover ? '<div class="bdesc">' + (hasBody(it.desc) ? esc(it.desc)
         : (follow ? "关注的主播正在直播" : "直播推荐")) + "</div>" : "") +
       '<div class="acts">' +
-        '<button class="sec" data-act="refresh" data-label="换一条">' + ic("shuffle") + "换一条</button>" +
-        '<button class="sec" data-act="like" data-label="喜欢">' + ic("thumb-up") + "喜欢</button>" +
-        '<button class="sec" data-act="dislike" data-label="不喜欢">' + ic("thumb-down") + "不喜欢</button>" +
-        '<button class="sec" data-act="block" data-label="屏蔽作者">' + ic("ban") + "屏蔽作者</button>" +
-        '<button class="sec" data-act="save" data-label="收藏">' + ic("star") + "收藏</button>" +
-        '<button class="sec" data-act="open" data-label="进直播间">' + ic("play") + "进直播间</button>" +
+        // v0.4.64: 可补位按钮按「最喜欢 → 其次」的阅读顺序排在主操作中间；
+        // 宽条由 fitActs() 按真实宽度依次点亮，剩下的仍收在「更多」。
+        '<button class="sec moreItem" data-act="like" data-label="喜欢" title="喜欢">' + ic("thumb-up") + "喜欢</button>" +
+        '<button class="sec" data-act="dislike" data-label="不喜欢" title="不喜欢">' + ic("thumb-down") + "不喜欢</button>" +
+        '<button class="sec" data-act="save" data-label="收藏" title="收藏">' + ic("star") + "收藏</button>" +
+        '<button class="sec moreItem" data-act="later" data-label="稍后读" title="稍后读">' + ic("clock") + "稍后读</button>" +
+        '<button class="sec" data-act="open" data-label="进直播间" title="进直播间">' + ic("play") + "进直播间</button>" +
+        '<button class="sec moreItem" data-act="refresh" data-label="换一条" title="换一条">' + ic("shuffle") + "换一条</button>" +
+        '<button class="sec moreItem" data-act="block" data-label="屏蔽作者" title="屏蔽作者">' + ic("ban") + "屏蔽作者</button>" +
+        '<button class="sec moreBtn" data-act="more" data-label="更多" title="更多" aria-label="更多操作">' + ic("more") + "更多</button>" +
       "</div></article>";
   }
   function hasBody(t) {
     // 有的源简介就是一个 "-" 或 "…"(等于没内容): 文字卡里别留一行孤零零的破折号
     const s = String(t || "").trim();
     if (!s) return false;
+    if (/^https?:\/\/\S+$/i.test(s)) return false;   // 裸链接不是简介, 别把它当正文铺在卡片里
     return !/^[-—–_.。…·,，、;；:：!！?？"“”'‘’()（）\[\]【】~\s]+$/.test(s);
   }
   function cardHTML(it) {
@@ -794,9 +1263,6 @@
     const covers = (it.covers && it.covers.length) ? it.covers : (it.cover ? [it.cover] : []);
     const url = it.url || "";
     const bvid = (url.match(/BV[0-9A-Za-z]{8,12}/) || [])[0] || "";
-    // 站内阅读：贴吧 wap 帖 / 小黑盒帖子都能直接解析成文（不依赖浏览器窗口）
-    const tid = plat === "贴吧" ? ((url.match(/\/p\/(\d+)/) || [])[1] || "") : "";
-    const xlid = plat === "小黑盒" ? ((url.match(/bbs\/link\/([0-9A-Za-z]+)/) || [])[1] || "") : "";
     // v0.3.1.65 用户要求: 封面悬停试播时不要再冒出"打开原文"的提示条 —— 那是 title 原生
     // tooltip, 鼠标停在封面上等预览就一定会弹出来挡住画面。入口不变(点封面仍打开原文),
     // 只是不再有 title; 读屏用户靠 aria-label 拿到同样的说明。
@@ -812,20 +1278,23 @@
     const tmTxt = it.pubdate ? ago(it.pubdate) : "";
     const followBadge = followed
       ? '<span class="pf" data-follow="1" title="你关注的人发布">关注的人</span>' : "";
+    const savedOn = !!(S.savedOn && S.savedOn.has(it.key));
+    const laterOn = !!(S.laterOn && S.laterOn.has(it.key));
     const thumb = hasCover
-      ? '<div class="thumb"' + openAttr + ">" + '<img loading="lazy" referrerpolicy="no-referrer" src="' +
-        esc(covers[0]) + '" onerror="msImgFail(this)">' +
+      ? '<div class="thumb" style="--ph:' + hueOf(it.key || it.title || "") + '"' + openAttr + ">" + '<img loading="lazy" decoding="async" referrerpolicy="no-referrer" data-src="' +
+        esc(covers[0]) + '" onload="this.classList.add(\'ok\')" onerror="msImgFail(this)">' +
         (it.duration_known && it.duration ? '<div class="dur">' + dur(it.duration) + "</div>" : "") +
-        // 这条角标行只留互动数据。发布时间 v0.3.1.66 起挪到 up 名那一行(.byline 里的 .tm,
-        // 用户要求), 大图模式再在封面角标里显示一遍就是同一个信息两处出现。
+        // v0.4.65: 封面数据条（替代 No. 编号牌）—— 播放量（播放图标+数字）/ 弹幕 / 评论 / 点赞，
+        // 全部是真实字段；位置在封面下沿的黑色渐变上，时长右下角，和 B 站卡片一样。
         '<div class="stats">' +
-        "<span>播放 " + fmt(it.views) + "</span>" +
+        '<span title="播放量">' + ic("play", "xs") + fmt(it.views) + "</span>" +
         (it.danmaku != null ? "<span>弹 " + fmt(it.danmaku) + "</span>" : "") +
-        (it.reply != null ? "<span>评 " + fmt(it.reply) + "</span>" : "") + "</div></div>"
+        (it.reply != null ? "<span>评 " + fmt(it.reply) + "</span>" : "") +
+        (it.likes != null ? "<span>赞 " + fmt(it.likes) + "</span>" : "") + "</div></div>"
       : "";
     const body = hasBody(it.desc);
-    const metaLine = esc(it.author || "用户") + " · 播放 " + fmt(it.views) +
-      (it.pubdate ? " · " + ago(it.pubdate) : "");
+    const metaLine = esc(it.author || "用户") + " │ 播放 " + fmt(it.views) +
+      (it.pubdate ? " │ " + ago(it.pubdate) : "");
     return '<article class="card' + (hasCover ? "" : " text") + (body ? "" : " nometa") +
       '" data-key="' + esc(it.key) +
       '" data-author="' + esc(it.author) +
@@ -836,16 +1305,20 @@
       (hasCover ? "" : '<div class="tpanel"' + openAttr + '><div class="tq">' +
         esc(body ? it.desc : metaLine) + "</div></div>") +
       '<h3><span class="pb ' + cls + '">' + esc(plat) + '</span><span class="t"' + openAttr + ' title="' +
-        esc(it.title) + '">' + esc(it.title) + "</span></h3>" +
+        esc(it.title) + '">' + esc(it.title) + "</span>" +
+        // v0.4.81(用户要求): 五列小卡的标题右侧多一枚 ⋮ 按钮 —— 平时收着，点它才展开动作面板；
+        // v0.4.83(用户要求): 五列画廊的大卡（g-top）同样用这枚 ⋮，不再走悬停动作条；
+        // 其它版式由 CSS 隐藏这枚按钮，仍走原来的悬停动作条。
+        '<button type="button" class="cardKebab" data-act="more" aria-label="更多操作" title="更多操作" aria-haspopup="true" aria-expanded="false">' + ic("kebab") + "</button></h3>" +
       // 大图模式的作者行(v0.3.1.64 用户要求): 作者名紧跟在标题下面, 用强调色。
       // 单栏/双栏不显示(那时作者本来就在正文那行的 meta 里); 封面图加载失败会被 msImgFail()
       // 补上 .text, 那种卡片同样靠 .col .meta 显示作者, 所以 CSS 里 .text 卡片会藏掉这行。
       (hasCover ? '<div class="byline">' + followBadge +
         '<span class="au">' + esc(it.author || "用户") + "</span>" +
-        (tmTxt ? '<span class="tm"> · ' + esc(tmTxt) + "</span>" : "") + "</div>" : "") +
+        (tmTxt ? '<span class="tm"> │ ' + esc(tmTxt) + "</span>" : "") + "</div>" : "") +
       '<div class="media">' + thumb + '<div class="col">' +
-        '<div class="meta">' + followBadge + '<span class="au">' + esc(it.author || "用户") + "</span> · 播放 " +
-          fmt(it.views) + (tmTxt ? " · " + tmTxt : "") + "</div>" +
+        '<div class="meta">' + followBadge + '<span class="au">' + esc(it.author || "用户") + "</span> │ 播放 " +
+          fmt(it.views) + (tmTxt ? " │ " + tmTxt : "") + "</div>" +
         (body ? '<div class="desc">' + esc(it.desc) + "</div>" : "") +
         (it.reason ? '<div class="reason">' + ic("bulb", "xs") + "<span>" + esc(it.reason) + "</span></div>" : "") +
       "</div></div>" +
@@ -856,14 +1329,18 @@
         // 打开原文 / 站内播放两个按钮已删除：点标题或缩略图就是打开原文，那两个按钮是重复入口
         // data-label 是给悬停浮层用的文字: 按钮本身只留图标(尺寸固定), 文字由 ::after 浮层显示,
         // 不改变按钮占位 —— 否则文字一撑宽就把右邻顶走, 鼠标横扫会跳过按钮(用户报的第二个问题)
-        '<button class="sec" data-act="refresh" data-label="换一条">' + ic("shuffle") + "换一条</button>" +
-        '<button class="sec" data-act="like" data-label="喜欢">' + ic("thumb-up") + "喜欢</button>" +
-        '<button class="sec" data-act="dislike" data-label="不喜欢">' + ic("thumb-down") + "不喜欢</button>" +
-        '<button class="sec" data-act="block" data-label="屏蔽作者">' + ic("ban") + "屏蔽作者</button>" +
-        (tid ? '<button class="sec" data-act="read" data-tid="' + esc(tid) + '" data-label="站内阅读">' + ic("list") + "站内阅读</button>"
-             : xlid ? '<button class="sec" data-act="xread" data-lid="' + esc(xlid) + '" data-label="站内阅读">' + ic("list") + "站内阅读</button>" : "") +
-        '<button class="sec" data-act="save" data-label="收藏">' + ic("star") + "收藏</button>" +
-        '<button class="sec" data-act="ask" data-label="问问 AI">' + ic("spark") + "问问 AI</button>" +
+        // v0.4.59: .moreItem = 收进「…」的次要操作(经典三栏下仍是原样常显); .moreBtn 只在阅读优先显示
+        // v0.4.64: 可补位按钮（喜欢 / 稍后读 / 换一条 / 屏蔽作者）按阅读顺序插在主操作之间，
+        // 宽条由 fitActs() 按实际宽度逐个补到放不下为止；小卡仍是四个主操作 + 更多。
+        // v0.4.67: 阅读面板停用，原来的「站内阅读」按钮一并撤掉（点卡片就是直接打开原文）。
+        '<button class="sec moreItem" data-act="like" data-label="喜欢" title="喜欢">' + ic("thumb-up") + "喜欢</button>" +
+        '<button class="sec" data-act="dislike" data-label="不喜欢" title="不喜欢">' + ic("thumb-down") + "不喜欢</button>" +
+        '<button class="sec' + (savedOn ? " on" : "") + '" data-act="save" data-label="收藏" title="收藏">' + ic("star") + "收藏</button>" +
+        '<button class="sec moreItem' + (laterOn ? " on" : "") + '" data-act="later" data-label="稍后读" title="稍后读">' + ic("clock") + "稍后读</button>" +
+        '<button class="sec" data-act="ask" data-label="问问 AI" title="问问 AI">' + ic("spark") + "问问 AI</button>" +
+        '<button class="sec moreItem" data-act="refresh" data-label="换一条" title="换一条">' + ic("shuffle") + "换一条</button>" +
+        '<button class="sec moreItem" data-act="block" data-label="屏蔽作者" title="屏蔽作者">' + ic("ban") + "屏蔽作者</button>" +
+        '<button class="sec moreBtn" data-act="more" data-label="更多" title="更多" aria-label="更多操作">' + ic("more") + "更多</button>" +
       "</div></article>";
   }
   /* 空态：不再只丢一句"没有内容"。每一态都写清「现在是什么情况 + 下一步点哪里」。
@@ -931,12 +1408,14 @@
   }, { threshold: [0.5] }) : null;
 
   function renderItems(items) {
+    rememberItems(items);
     if (!items.length) {
-      if (S.offset === 0) $("#list").innerHTML = renderEmpty(emptyKind(), S.q);
+      if (S.offset === 0) { $("#list").innerHTML = renderEmpty(emptyKind(), S.q); syncFeedHead(); }
       return;
     }
     const wrap = document.createElement("div");
     wrap.innerHTML = items.map(cardHTML).join("");
+    const added = Array.prototype.slice.call(wrap.children);
     const list = $("#list");
     if (S.offset === 0) list.innerHTML = "";
     while (wrap.firstChild) list.appendChild(wrap.firstChild);
@@ -953,23 +1432,30 @@
       list.scrollTop = Math.max(0, list.scrollTop - removed);
     }
     applySrcFilter();
+    applyReadState();
+    if (S.selKey) { const sc = cardByKey(S.selKey); if (sc) { sc.classList.add("sel"); syncActsCard(sc); } }
     if (viewObs && S.view === "feed" && !S.q) {
-      // 已上报过的元素是 unobserve 状态; 重复 observe 无副作用。隐藏(别的平台)的卡
-      // 不算 intersecting, 不会被计入。
-      list.querySelectorAll(".card").forEach(function (c) { viewObs.observe(c); });
+      // 只观察本次新增的卡: 旧卡早已 observe 过。每次翻页都扫全部卡片是白花的 O(n)。
+      added.forEach(function (c) {
+        if (c.classList && c.classList.contains("card")) viewObs.observe(c);
+      });
     }
+    // 首屏/重载时重新量一次宽度，窗口/字缩放变过也不会停在错误的列数。
+    if (S.offset === 0) applyListCols();
   }
   async function loadFeed(refresh) {
+    // v0.4.65: 设置 / 消息里绝不往隐藏的 #list 写数据（旧实现会在背后重刷，返回时对不上）。
+    if (PANES[S.view]) return null;
     if (S.loading) return;
     S.loading = true;
     const myGen = S.reqGen;
     const stale = () => myGen !== S.reqGen;   // 界面已经不认这次请求了
     const isFeed = S.view === "feed";
     if (refresh || !isFeed) S.offset = 0;
+    let d;
     try {
-      let d;
       if (S.view === "history") d = await api("/api/history");
-      else if (S.view === "saved") d = await api("/api/saved?kind=fav");   // 旧版「收藏」写的就是 fav
+      else if (S.view === "saved") d = await api("/api/saved?kind=" + encodeURIComponent(S.savedKind || "fav"));   // fav=收藏 / later=稍后读
       else {
         const p = [];
         if (S.q) p.push("q=" + encodeURIComponent(S.q), "sort=" + S.sort);
@@ -996,9 +1482,14 @@
           // 具体说什么由触发方决定（清空信息池 → 「正在按当前设置重新收录…」）
           // 一次都没配好来源（没吧列表 / 没登录 / 从没抓过）时，"正在准备内容…"会一直转下去 ——
           // 后端根本没有东西可抓。这时换成一张能点走的卡：去配来源。
-          $("#list").innerHTML = S.emptyMsg
-            ? '<div class="empty">' + ic("refresh") + "<span>" + esc(S.emptyMsg) + "</span></div>"
-            : renderEmpty(S.setupNeeded ? "first" : "waiting");
+          // v0.4.59 阅读优先：骨架屏代替「正在准备内容…」（首次使用引导仍保留可点的空态卡）
+          if (readerUI() && !S.setupNeeded) {
+            $("#list").innerHTML = renderSkeleton(S.emptyMsg || "");
+          } else {
+            $("#list").innerHTML = S.emptyMsg
+              ? '<div class="empty">' + ic("refresh") + "<span>" + esc(S.emptyMsg) + "</span></div>"
+              : renderEmpty(S.setupNeeded ? "first" : "waiting");
+          }
         }
         S.refillTries = (S.refillTries || 0) + 1;
         S.loading = false;
@@ -1021,14 +1512,26 @@
       }
       S.refillTries = 0;
       S.waiting = false;
+      S.failStreak = 0;
       S.emptyMsg = "";          // 有内容了，清掉"正在重收"之类的说明
+      if (S.view === "saved") {
+        const set = (S.savedKind || "fav") === "later" ? S.laterOn : S.savedOn;
+        items.forEach((it) => { if (it && it.key) set.add(it.key); });
+      }
       renderItems(items);
       S.offset = Number.isInteger(d.next_offset) ? d.next_offset : S.offset + items.length;
       // 到底了没有：信息流是无限的（池子会一直补，绝不置 done，否则预取永久停住）；
       // 历史/收藏一次给全；搜索是一组**有限**结果 —— 后端 has_more 说没有、或这一页已经空，
       // 就得停，否则预取会拿着同一个 offset 反复要空页（实测过 3625 次请求）。
       S.done = !isFeed || (!!S.q && (!d.has_more || !items.length));
-    } catch (e) { if (!stale()) toast("加载失败：" + e, true); }
+    } catch (e) {
+      if (!stale()) {
+        S.failStreak = (S.failStreak || 0) + 1;
+        // 阅读优先：首屏失败给「重试」卡（不叠 toast）；已有内容时只在第一次失败提示一次，别刷屏
+        if (readerUI() && !document.querySelector("#list .card")) $("#list").innerHTML = renderLoadError(String(e));
+        else if (!readerUI() || S.failStreak === 1) toast("加载失败：" + e, true);
+      }
+    }
     if (!stale()) S.loading = false;            // 过期响应不负责交还 loading（新请求已经接手）
     // 必须在放开 loading 之后再判：否则 ensureBuffer 被自己的 loading 挡掉，
     // 一次只取一页就断链，快速滑动时余量永远补不满（改前就是这个问题）
@@ -1043,8 +1546,11 @@
   function restartFeed() {
     S.reqGen++;
     S.loading = false;
-    S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0;
+    S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0; S.failStreak = 0;
     if (S.view === "live") { loadLive(true); return; }   // 平台权重/筛选变了，直播页也跟着重取
+    // v0.4.65: 在设置/消息里改了筛选，先不偷偷重刷隐藏的信息流；记下来，回到信息流再重取。
+    if (PANES[S.view]) { S.pendingFeedReload = true; return; }
+    S.pendingFeedReload = false;
     loadFeed(false);
   }
 
@@ -1057,7 +1563,7 @@
     if (s.name === "贴吧" && s.browser_channel) {
       // 通道在用但窗口里也被拦(403)时别报"正常" —— 那时要重新验证, 而不是让用户等着
       const bad = /安全验证|403|wappass/.test(err);
-      return { text: bad ? "窗口通道 · 需重新验证" : ("窗口通道 · " + (s.last_fetch ? "更新于 " + ago(s.last_fetch) : "待抓取")),
+      return { text: bad ? "窗口通道 │ 需重新验证" : ("窗口通道 │ " + (s.last_fetch ? "更新于 " + ago(s.last_fetch) : "待抓取")),
                warn: bad, verify: bad,
                tip: ("已验证的浏览器窗口在接管贴吧抓取（窗口闲置 30 分钟才会自动关闭，关掉后回落直连）\n"
                      + (err ? (bad ? "验证窗口自己也被拦了，点这一行重新拖一次滑块：" : "上次直连报错：") + err + " " : "")
@@ -1097,7 +1603,7 @@
       $("#stCost").textContent = "¥" + (sm.cost || 0);
       const warn = $("#metaWarn");
       warn.hidden = !!d.ai_on;
-      warn.textContent = "AI 未配置 · 按热度排序";
+      warn.textContent = "AI 未配置 │ 按热度排序";
       S.aiOn = !!d.ai_on;          // 聊天改设置要走了模型才知道能不能"先想再改"
       S.setupNeeded = !d.configured;
       // 没配 AI 时右栏默认收起（用户要求）：一个发不出话的输入框占掉 1/3 屏宽，
@@ -1125,10 +1631,15 @@
       });
     } catch (e) {}
   }
+  let _srcApplied = "";
   function applySrcFilter() {
-    $$("#list .card").forEach((c) => {
-      c.style.display = (!S.src || c.dataset.plat === S.src) ? "" : "none";
-    });
+    // 没开平台筛选、上次也没开时整表跳过: 几百张卡逐个写 style.display 纯属浪费
+    if (S.src || _srcApplied) {
+      $$("#list .card").forEach((c) => {
+        c.style.display = (!S.src || c.dataset.plat === S.src) ? "" : "none";
+      });
+    }
+    _srcApplied = S.src;
     $$(".nav.src").forEach((b) => b.classList.toggle("on", b.dataset.src === S.src));
     const old = $("#srcChip");
     if (old) old.remove();
@@ -1142,6 +1653,8 @@
       };
       $("#listTools").appendChild(chip);
     }
+    // 隐藏/显示卡片会改变每组的条数，分组标记和「刷新本组」按钮跟着重排。
+    syncGalleryGroups();
   }
   // ---------- 预取：滑动时下方始终留着够看的余量 ----------
   // 用户要的是"一直刷下去不用等"，页脚已经彻底删掉，任何等待都不再提示。
@@ -1149,9 +1662,9 @@
   // 按屏高留的余量在四列下几眼就滑没了 —— 用户划快一点就撞到底。
   const PREFETCH_SCREENS = 4;    // 至少留着几屏高度
   const PREFETCH_ITEMS = 300;    // 且至少留着这么多条（覆盖任意列数；四列下一屏约 23 条，300 条 ≈ 13 屏）
-  const MAX_CARDS = 1500;        // 卡片 DOM 上限：一直刷下去也不能无限堆
-  const TRIM_CARDS = 500;        // 超限时从最老的丢掉这么多张
-  let prefetchTick = false;
+  const MAX_CARDS = 600;         // 卡片 DOM 上限：一直刷下去也不能无限堆
+  const TRIM_CARDS = 200;        // 超限时从最老的丢掉这么多张
+  let prefetchTick = false, _aheadAt = 0;
   function aheadCount() {        // 视口下方还有多少张**看得见的**卡
     const el = $("#list");
     if (!el) return 0;
@@ -1170,10 +1683,17 @@
   function ensureBuffer() {
     // 搜索也走同一条预取：后端 /api/search 支持 offset，原来 S.q 直接 return 导致搜索只有一页
     if (S.view !== "feed" || S.done || S.loading || S.waiting) return;
+    if ((S.failStreak || 0) >= 2) return;   // 连续失败先停自动预取，等用户点「重试」/刷新，别空转刷 toast
     const el = $("#list");
     if (!el || !el.clientHeight) return;
     const shortByHeight = el.scrollHeight - (el.scrollTop + el.clientHeight) < PREFETCH_SCREENS * el.clientHeight;
-    if (shortByHeight || aheadCount() < PREFETCH_ITEMS) loadFeed(false);
+    if (shortByHeight) { loadFeed(false); return; }
+    // aheadCount 要读 offsetTop(强制布局)并遍历全部卡片: 滚动时每帧都算会拖慢滚动,
+    // 节流到 400ms 一次(它只是条数余量的第二道保险, 屏高余量已覆盖主要场景)。
+    const now = Date.now();
+    if (now - _aheadAt < 400) return;
+    _aheadAt = now;
+    if (aheadCount() < PREFETCH_ITEMS) loadFeed(false);
   }
   $("#list").addEventListener("scroll", () => {
     if (prefetchTick) return;                 // 每帧最多判一次，别在快速滑动时狂算
@@ -1193,17 +1713,65 @@
     const card = e.target.closest(".card");
     if (!card) return;
     const el = e.target.closest("[data-act]");
-    if (!el) return;
-    const key = card.dataset.key, act = el.dataset.act;
-    if (act === "open") {
-      const tt = card.querySelector("h3 .t");
-      openItem(key, card.dataset.url, tt ? tt.textContent : "");
+    const reader = readerUI();
+    if (!el) {
+      // 点在小卡浮层的空白处（按钮间隙 / 内边距）不算点卡片，别顺手把原文打开
+      if (e.target.closest(".acts")) return;
+      // v0.4.67: 点卡片任意空白 / 标题 / 封面都直接打开原文；不再弹站内阅读面板。
+      if (reader && !e.target.closest("button")) openCardItem(card);
       return;
     }
+    const key = card.dataset.key, act = el.dataset.act;
+    if (act === "refreshGroup") { await refreshGalleryGroup(el); return; }
+    // 动作面板（⋮ 浮层）里点了任一操作就收起浮层（再找 ⋮ 重新展开），同时撤掉选中态
+    if (act !== "more" && el.closest(".acts") && isKebabCard(card) && card.classList.contains("more-open")) {
+      // 刚拉出的一瞬间忽略点击：双击 ⋮ 时第二下会落在第一行按钮上（不能误触收藏 / 屏蔽）
+      if (Date.now() - (card._menuAt || 0) < 200) { e.preventDefault(); return; }
+      card.classList.remove("more-open");
+      const kb = card.querySelector(".cardKebab");
+      if (kb) kb.setAttribute("aria-expanded", "false");
+      clearCardSel(card);
+    }
+    if (act === "more") {
+      const open = !card.classList.contains("more-open");
+      closeCardMore(card);
+      card.classList.toggle("more-open", open);
+      if (el.classList.contains("cardKebab")) el.setAttribute("aria-expanded", open ? "true" : "false");
+      if (!open) {
+        // v0.4.83(用户要求): 按 ⋮ 收回面板时一并取消这张卡的选中态（键盘选中的 .sel +
+        // 按钮残留焦点带来的 :focus-within 高亮），不然高亮会一直留着。
+        clearCardSel(card);
+        syncActsCard(card);
+        return;
+      }
+      // 面板是浮层：拉出后顶替标题那一块（标题文字/作者行/简介隐藏），贴在标题原位置展开，
+      // 不占流、不顶卡片；卡片太矮时把面板往上收一点，保证整块留在卡片里。
+      if (isKebabCard(card)) {
+        const h3 = card.querySelector("h3"), acts = card.querySelector(".acts");
+        if (h3 && acts) {
+          // 先让面板按自然高度量一次（去掉 CSS 的 bottom:0 拉伸），再决定贴在哪
+          acts.style.setProperty("bottom", "auto", "important");
+          const ah = acts.offsetHeight || 0;
+          acts.style.removeProperty("bottom");
+          const top = Math.max(0, Math.min(Math.round(h3.offsetTop), Math.round(card.clientHeight - ah)));
+          acts.style.setProperty("--menu-top", top + "px");
+          card._menuAt = Date.now();
+        }
+      }
+      syncActsCard(card);
+      return;
+    }
+    if (act === "open") { openCardItem(card); return; }
     if (act === "refresh") {
       const r = await save("/api/feed/refresh", { key: key, q: S.q }, "换一条");
       if (!r) return;                                   // 已提示失败，不再叠一条
-      if (r.ok && r.item) { card.outerHTML = cardHTML(r.item); applySrcFilter(); }
+      if (r.ok && r.item) {
+        rememberItem(r.item);
+        card.outerHTML = cardHTML(r.item);
+        applySrcFilter();
+        applyReadState();
+        if (reader && S.selKey === r.item.key) { const nc = cardByKey(r.item.key); if (nc) { nc.classList.add("sel"); syncActsCard(nc); } }
+      }
       else toast("暂无可用内容替换", true);
       return;
     }
@@ -1220,29 +1788,40 @@
       return;
     }
     if (act === "dislike") {
+      if (reader) { await readerDislike(card); return; }
       if (!(await save("/api/feedback", { key: key, action: "dislike" }, "记录不喜欢"))) return;
       card.remove();
+      syncGalleryGroups();
       return;
     }
-    if (act === "read" || act === "xread") {
-      openReader(act === "read" ? { tid: el.dataset.tid } : { lid: el.dataset.lid });
-      return;
-    }
+    if (act === "read" || act === "xread") { openCardItem(card); return; }   // 旧 DOM 兼容：同样直接打开原文
     if (act === "save") {
-      const btn = el, kind = "fav";
-      const on = !btn.classList.contains("on");
-      if (!(await save("/api/saved", { key: key, kind: kind, remove: !on }, "收藏"))) return;
-      btn.classList.toggle("on", on);
+      const on = !(S.savedOn && S.savedOn.has(key));
+      if (!(await save("/api/saved", { key: key, kind: "fav", remove: !on }, "收藏"))) return;
+      syncSaveUI(key, on);
+      return;
+    }
+    if (act === "later") {
+      const on = !(S.laterOn && S.laterOn.has(key));
+      if (!(await save("/api/saved", { key: key, kind: "later", remove: !on }, "稍后读"))) return;
+      if (!S.laterOn) S.laterOn = new Set();
+      if (on) S.laterOn.add(key); else S.laterOn.delete(key);
+      el.classList.toggle("on", on);
+      toast(on ? "已加入稍后读" : "已移出稍后读");
       return;
     }
     if (act === "block") {
+      if (reader) { await readerBlock(card); return; }
       if (!(await save("/api/blacklist", { kind: "author", value: card.dataset.author }, "屏蔽作者"))) return;
       $$('.card[data-author="' + CSS.escape(card.dataset.author) + '"]').forEach((c) => c.remove());
+      syncGalleryGroups();
       loadBlacklist();
       return;
     }
     if (act === "ask") {
-      S.ctx = { key: key, title: (card.querySelector("h3 .t") || {}).textContent || "" };
+      const t = (card.querySelector("h3 .t") || {}).textContent || "";
+      if (reader) { askAiAbout(t, key); return; }
+      S.ctx = { key: key, title: t };
       $("#ctxBar").classList.add("show");
       $("#ctxTitle").textContent = "正在针对：《" + S.ctx.title + "》";
       save("/api/chat/ctx", { cid: S.cid, key: S.ctx.key, title: S.ctx.title }, "设置上下文");
@@ -1258,33 +1837,11 @@
   // 切走信息流时把它的 DOM 和分页状态存下来, 切回来原样贴回。
   // 否则每次"历史→信息流"都要清空重取, 用户要看着空列表等 —— 而这批内容其实还在手里。
   // （不影响"切视图必须清掉旧视图内容"那条: 存的是信息流自己的东西, 不是别的视图的。）
-  let feedKeep = null;
-  function keepFeed(view) {
-    const l = $("#list");
-    // 调用点已经在 S.view 被改掉之后, 所以视图名由调用方传进来
-    if (!l || !view) return;
-    const si = $("#searchInput");
-    // 搜索词/排序/平台筛选也要一起存: 原来只存了卡片和分页, 于是"搜着搜着进设置再回来"
-    // 搜索框空了、结果也变了。存进来的东西必须能原样还原, 否则还原就是一次假刷新。
-    feedKeep = { view: view, html: l.innerHTML, top: l.scrollTop,
-                 offset: S.offset, done: S.done, gen: S.gen,
-                 q: S.q, sort: S.sort, src: S.src, input: si ? si.value : S.q };
-  }
-  function restoreFeed(view) {
-    const l = $("#list");
-    if (!l || !feedKeep || feedKeep.view !== view || !feedKeep.html) return false;
-    l.innerHTML = feedKeep.html;
-    l.scrollTop = feedKeep.top;
-    S.offset = feedKeep.offset; S.done = feedKeep.done;
-    if (feedKeep.gen != null) S.gen = feedKeep.gen;
-    S.q = feedKeep.q || "";
-    S.sort = feedKeep.sort || "default";
-    S.src = feedKeep.src || "";
-    const si = $("#searchInput"); if (si) si.value = feedKeep.input || "";
-    const ss = $("#sortSel"); if (ss) ss.value = S.sort;
-    applySrcFilter();
-    return true;
-  }
+  // v0.4.65: 去设置 / 消息 / 直播时不再把整条信息流序列化成 innerHTML 再重建。
+  // 列表 DOM 原地留着，只把 #list 隐藏；返回同一个列表时直接显示同一批节点，
+  // 只补做一次版式校准。返回卡顿的大头就是「重建所有卡片 DOM + 同时解码所有封面」。
+  let paneListKeep = null;   // 当前二级界面是从哪个列表进来的
+  let paneListScroll = 0;    // 离开时列表滚到哪，返回同一列表时恢复
 
   const PANES = { settings: "viewSettings", msg: "viewMsg", live: "viewLive" };
   function setView(v) {
@@ -1292,40 +1849,56 @@
     const pane = PANES[v] || null;
     const inPane = !!pane;
     const prevPane = !!PANES[prev];
-    // 离开信息流（去设置/消息，或去历史/收藏）之前先把它整块存下来。
-    // 这里的 prev 判断必须在下面那个"换视图"分支之外 —— 进设置时 inPane 为 true，
-    // 那个分支根本进不去，于是从来没存过 —— 这就是"点开设置再回来，首页被刷新了"的根因。
-    if (prev === "feed" && v !== "feed") keepFeed("feed");
+    const listEl = $("#list");
+    const hasListCards = !!(listEl && listEl.querySelector(".card"));
+    // 从列表第一次进入二级界面：记住是谁、滚到哪；列表内容不搬走也不重建。
+    if (!prevPane) {
+      paneListKeep = null;
+      paneListScroll = 0;
+      if (inPane && prev && !PANES[prev] && hasListCards) {
+        paneListKeep = prev;
+        paneListScroll = listEl.scrollTop;
+      }
+    }
+    const backSameList = prevPane && !inPane && !!paneListKeep && paneListKeep === v;
+    if (prevPane && !inPane && !backSameList) { paneListKeep = null; paneListScroll = 0; }
+    clearActsStates();   // 清掉悬停动作条的锁高，但不动列表内容
     S.view = v;
-    const backFromPane = prevPane && !inPane;   // 从设置/消息返回列表：刚才那屏内容还在手里
     if (!inPane) {
       S.lastList = v;
-      if (!backFromPane) {   // 列表视图之间互切才清空重取；从设置回来要原样贴回
+      if (!backSameList) {   // 列表视图之间互切才清空重取；从二级界面回到同一列表时原地保留
         S.q = "";
         const si = $("#searchInput"); if (si) si.value = "";
         S.offset = 0;
         if (prev !== v) {
-          // 换视图必须把列表清干净再画。
-          // 起因: "绝不清空列表"那条规则只该管**同一个视图里滚动**；跨视图时如果新视图这一批
-          // 恰好返回空（会话游标暂时没货、正在补池），旧视图的卡片就会一直留在屏幕上，
-          // 看起来就是"点了信息流不跳转"。
+          // 换视图必须把列表清干净再画（跨视图时旧卡片不能残留，否则空响应时会看起来没跳转）。
           S.done = false; S.waiting = false; S.refillTries = 0;
-          const l = $("#list"); if (l) l.innerHTML = "";
+          if (listEl) listEl.innerHTML = "";
         }
       }
     }
     // 中间是内容展示区：列表 / 设置 / 消息 都在这一层切换，不用浮层
     $$(".viewPane").forEach((p) => p.classList.toggle("show", p.id === pane));
     ["#listTools", "#list"].forEach((s) => $(s).classList.toggle("hidden", inPane));
+    if (v !== prev) closeReaderPanel();
     // 二级界面：左上角收放开关换成「返回」（也不让它收侧栏）；设置时左栏被设置导航顶替
     document.body.classList.toggle("in-settings", v === "settings");
+    // v0.4.80: 设置页的侧栏本来就是常驻停靠的；如果进来之前是「展开的浮层侧栏」（rail-open，
+    // 带一层黑罩），这里把它收掉 —— 否则黑罩会留在设置页上，得再点一下屏幕才变亮。
+    if (v === "settings" && prefs.railOpen) setRailOpen(false);
     $("#toggleLeft").style.display = inPane ? "none" : "";
     $("#toggleRight").style.display = inPane ? "none" : "";
     $("#btnBack").style.display = inPane ? "" : "none";
     $$(".nav[data-nav]").forEach((b) => b.classList.toggle("on", b.dataset.nav === v));
     $("#btnSettings").classList.toggle("on", v === "settings");
+    // ★ 先切好 body.in-settings / 顶栏（会改变中区可用宽度），再让 syncFeedHead/decorateStream
+    //   去量动作条宽度；反过来的话返回信息流时会先用"设置页的窄中区"量一遍、撤掉类后再量一遍，
+    //   几百张卡片的 fitActsCard 缓存全部失效 —— 这就是返回时卡一下的根因（v0.4.65 实测）。
+    syncListTabs();
+    syncFeedHead();
+    decorateStream();
     // 窄屏：切视图时把抽屉和聊天面板都收起来，否则它们会盖住刚切过去的视图
-    if (narrow()) document.body.classList.remove("drawer", "chatOpen");
+    if (narrow()) { document.body.classList.remove("drawer", "chatOpen"); syncRailToggleLabel(); }
     syncTabs();
     saveState();
     S.reqGen++;        // 切视图时作废在途请求，免得旧视图的数据追加到新视图上
@@ -1334,7 +1907,26 @@
     if (v === "msg") { markMessagesRead(); renderMsgPane(); return; }
     if (v === "live") { loadLive(false); return; }
     if (inPane) return;
-    if (backFromPane && restoreFeed(v)) { saveState(); return; }   // 手里还有刚才那屏 → 原样贴回，秒切不重取
+    if (backSameList) {
+      // 返回进来时卡片还是原来那批 DOM；版式/窗口若在设置里改过，这里一次校准。
+      // 没改过时 syncGalleryGroups/fitAllActs 基本走缓存，不会重新量几百张卡。
+      paneListKeep = null;
+      applySrcFilter();
+      applyListCols();
+      if (listEl) listEl.scrollTop = paneListScroll;
+      paneListScroll = 0;
+      if (v === "feed" && S.pendingFeedReload) {
+        S.pendingFeedReload = false;
+        restartFeed();   // 设置里确实改了筛选：回信息流时替用户自动重取（不常在返回路径上）
+      }
+      saveState();
+      return;
+    }
+    if (v === "feed" && S.pendingFeedReload) {
+      S.pendingFeedReload = false;
+      restartFeed();
+      return;
+    }
     loadFeed(false);   // 否则只取当前视图的内容（不换池子）
   }
   $("#sortSel").onchange = () => { S.sort = $("#sortSel").value; S.offset = 0; saveState(); loadFeed(true); };
@@ -1350,6 +1942,7 @@
     const have = new Set(Array.prototype.map.call(document.querySelectorAll("#list .card"), (c) => c.dataset.key));
     const fresh = (d.items || []).filter((it) => it && it.key && !have.has(it.key));
     if (!fresh.length) return 0;
+    rememberItems(fresh);
     const list = $("#list");
     if (!list) return 0;
     const h0 = list.scrollHeight;
@@ -1362,7 +1955,74 @@
     // 让新内容直接出现在眼前（刷新后本来就该先看到新的）。
     if (list.scrollTop > 0) list.scrollTop += (list.scrollHeight - h0);
     applySrcFilter();
+    applyReadState();
     return fresh.length;
+  }
+
+  // 一组 = 8 条（上面 3 条重要、下面 5 条次要）。整组刷新复用单卡「换一条」接口，
+  // 顺序请求避免后端在并发里抽到同一条；拿不到就保留原卡，最后只提示一次。
+  let groupRefreshBusy = false;
+  async function refreshGalleryGroup(btn) {
+    if (groupRefreshBusy) { toast("正在刷新上一组，稍等", true); return; }
+    const list = $("#list");
+    const card = btn && btn.closest ? btn.closest(".card") : null;
+    const gid = card ? card.dataset.gid : "";
+    if (!list || !card || gid === undefined || gid === null || gid === "") return;
+    const groupCards = Array.prototype.filter.call(list.querySelectorAll(".card"),
+      (c) => c.dataset.gid === gid);
+    if (!groupCards.length) return;
+    groupRefreshBusy = true;
+    const oldHtml = btn.innerHTML;
+    btn.disabled = true;
+    btn.classList.add("busy");
+    btn.innerHTML = ic("refresh", "xs") + "刷新中…";
+    const replaced = [];
+    let failed = 0;
+    try {
+      for (const c of groupCards) {
+        const key = c.dataset.key || "";
+        if (!key) { failed++; continue; }
+        try {
+          const r = await api("/api/feed/refresh", {
+            method: "POST", body: JSON.stringify({ key: key, q: S.q }),
+          });
+          if (r && r.ok && r.item) { rememberItem(r.item); replaced.push({ key: key, item: r.item }); }
+          else failed++;
+        } catch (e) { failed++; }
+      }
+      if (replaced.length && S.view === "feed") {
+        const now = new Map();
+        Array.prototype.forEach.call(list.querySelectorAll(".card"), (c) => {
+          if (c.dataset.key) now.set(c.dataset.key, c);
+        });
+        let changed = 0;
+        replaced.forEach((x) => {
+          const c = now.get(x.key);
+          if (c && c.isConnected) { c.outerHTML = cardHTML(x.item); changed++; }
+        });
+        if (changed && replaced.some((x) => x.key === S.selKey)) S.selKey = "";
+        if (changed) {
+          applySrcFilter();
+          applyReadState();
+          syncFeedHead();
+          applyListCols();
+          if (viewObs && S.view === "feed" && !S.q) {
+            const fresh = new Set(replaced.map((x) => x.item.key));
+            $$("#list .card").forEach((c) => { if (fresh.has(c.dataset.key)) viewObs.observe(c); });
+          }
+        }
+      }
+      if (failed && S.view === "feed") {
+        toast(failed === groupCards.length ? "这一组暂时换不到新内容" : "有 " + failed + " 条暂时没换成", true);
+      }
+    } finally {
+      groupRefreshBusy = false;
+      if (btn.isConnected) {
+        btn.disabled = false;
+        btn.classList.remove("busy");
+        btn.innerHTML = oldHtml;
+      }
+    }
   }
 
   /* ================= 直播页（v0.3.1.51） ================= */
@@ -1373,12 +2033,12 @@
     const online = it.online != null ? it.online : it.views;
     return '<button class="liveTile' + (follow ? " follow" : "") + '" data-key="' + esc(it.key) +
       '" data-url="' + esc(it.url || "") + '" data-title="' + esc(it.title) + '" title="' + esc(it.title) + '">' +
-      '<span class="ltCov">' + (it.cover ? '<img loading="lazy" referrerpolicy="no-referrer" src="' +
+      '<span class="ltCov">' + (it.cover ? '<img loading="lazy" decoding="async" referrerpolicy="no-referrer" data-src="' +
         esc(it.cover) + '" onerror="this.remove()">' : "") +
         '<em class="ltLive">直播中</em><em class="ltHot">人气 ' + fmt(online) + "</em></span>" +
       '<span class="ltT">' + esc(it.title) + "</span>" +
-      '<span class="ltM">' + esc(it.author || "主播") + (it.tname ? " · " + esc(it.tname) : "") +
-        (it.live_time ? " · 开播 " + ago(it.live_time) : "") + "</span></button>";
+      '<span class="ltM">' + esc(it.author || "主播") + (it.tname ? " │ " + esc(it.tname) : "") +
+        (it.live_time ? " │ 开播 " + ago(it.live_time) : "") + "</span></button>";
   }
   function renderLive(d) {
     const box = $("#liveBody");
@@ -1388,7 +2048,7 @@
     const meta = $("#liveMeta");
     if (meta) {
       meta.textContent = (!d.ok && d.error) ? "拉取失败"
-        : (fu.length ? "关注 " + fu.length + " 人在播" : "") + (hot.length ? (fu.length ? " · " : "") + "热门 " + hot.length : "");
+        : (fu.length ? "关注 " + fu.length + " 人在播" : "") + (hot.length ? (fu.length ? " │ " : "") + "热门 " + hot.length : "");
     }
     if (!fu.length && !hot.length) {
       const msg = d.error ? d.error
@@ -1433,7 +2093,7 @@
     if (S.view === "msg") { renderMsgPane(); loadMessages(); return; }
     if (S.view === "live") { loadLive(true); loadStatus(); return; }
     if (S.view === "settings") { loadSettings(); loadBlacklist(); loadAccount(); loadStatus(); refreshFloatBall(); return; }
-    if (S.view !== "feed") { S.offset = 0; S.done = false; await loadFeed(false); loadStatus(); return; }
+    if (S.view !== "feed") { S.offset = 0; S.done = false; S.failStreak = 0; await loadFeed(false); loadStatus(); return; }
     if (refreshBusy || resumeBusy) return;   // 合并重复触发(托盘连点/单实例唤醒会多叫几次)
     refreshBusy = true;
     try {
@@ -1441,7 +2101,7 @@
       const gen0 = S.gen;
       S.reqGen++;                     // 在途的预取不要再来追加旧参数的内容
       S.loading = false;
-      S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0;
+      S.offset = 0; S.done = false; S.waiting = false; S.refillTries = 0; S.failStreak = 0;
       $("#btnRefresh").classList.add("busy");
       await loadFeed(true);
       loadStatus();
@@ -1539,7 +2199,24 @@
   // 窄屏（手机）：左栏是抽屉，右栏 AI 聊天是整屏面板 —— 都由 body 上的类控制显隐，
   // 免得它们要么不可达、要么一直盖住信息流。
   function narrow() { return window.matchMedia("(max-width:860px)").matches; }
-  function closeDrawer() { document.body.classList.remove("drawer"); }
+  // v0.4.65: 顶栏只保留一个侧栏按钮（原来的「打开导航」已删）。宽屏收放侧栏，
+  // 窄屏开合抽屉；标题和图标一起跟着状态走。
+  function syncRailToggleLabel() {
+    const tl = $("#toggleLeft"); if (!tl) return;
+    const small = narrow();
+    const drawerOn = document.body.classList.contains("drawer");
+    const reader = readerUI();
+    let label;
+    if (small) label = drawerOn ? "收起导航" : "打开导航";
+    else if (reader) label = (prefs.railOpen ? "收起" : "展开") + "侧栏 (Ctrl+B)";
+    else label = (prefs.le ? "展开" : "收起") + "左栏";
+    tl.title = label;
+    tl.setAttribute("aria-label", label);
+    const use = tl.querySelector("use");
+    if (use) use.setAttribute("href", (small || reader) ? "#i-sidebar" : "#i-chevron-left");
+    tl.classList.toggle("collapsed", !small && !reader && !!prefs.le);
+  }
+  function closeDrawer() { document.body.classList.remove("drawer"); syncRailToggleLabel(); }
   function syncTabs() {
     const chatOpen = document.body.classList.contains("chatOpen");
     $$("#tabbar button").forEach((x) => {
@@ -1554,17 +2231,22 @@
       x.classList.toggle("on", on);
     });
   }
-  $("#btnDrawer").onclick = () => document.body.classList.toggle("drawer");
-  $("#scrim").onclick = closeDrawer;
+  $("#scrim").onclick = () => { closeDrawer(); if (prefs.railOpen) setRailOpen(false); };
+  let resizeRaf = 0;
   window.addEventListener("resize", () => {
     if (!narrow()) document.body.classList.remove("drawer", "chatOpen");
-    syncTabs();
-    applyListCols();    // 窗口变宽变窄, 大图模式的列数跟着重算
+    syncRailToggleLabel();
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => {
+      resizeRaf = 0;
+      syncTabs();
+      applyListCols();    // 窗口变宽变窄, 大图模式的列数跟着重算
+    });
   });
 
   // 搜索常驻顶栏：显式触发。输入过程中**不搜** —— 每敲一个字就打一次 B站接口，
   // 既慢又喂风控；点右侧「搜索」或按 Enter 才发。清空输入自动退回信息流。
-  function runSearch() {
+  function runSearchPlain() {
     const q = $("#searchInput").value.trim();
     if (!q) { exitSearch(); return; }
     if (S.view !== "feed") setView("feed");   // 从设置/历史切回来（setView 会清空输入，下面写回）
@@ -1573,7 +2255,16 @@
     S.emptyMsg = "";
     saveState();
     $$(".nav[data-nav]").forEach((b) => b.classList.toggle("on", b.dataset.nav === "feed"));
+    syncFeedHead();
     restartFeed();   // 作废在途请求 + 立刻重取一屏（搜索不带 refresh=1）
+  }
+  // 命令栏融合「关键词搜索 + 自然语言筛选」：短词直接搜；读起来像一句话（且 AI 已配置）就交给
+  // AI 副驾，由它调 search_feed / 改设置工具，回复结束后自动把信息流切到结果上。
+  function runSearch() {
+    const q = $("#searchInput").value.trim();
+    if (!q) { exitSearch(); return; }
+    if (readerUI() && looksNaturalQuery(q)) { askAiFromSearch(); return; }
+    runSearchPlain();
   }
   function exitSearch() {
     if (!S.q) return;
@@ -1583,8 +2274,15 @@
     restartFeed();
   }
   $("#btnSearch").onclick = runSearch;
+  const bSearchAi = $("#btnSearchAi");
+  if (bSearchAi) bSearchAi.onclick = () => askAiFromSearch();
   $("#searchInput").addEventListener("keydown", (e) => {
-    if (e.key === "Enter") { e.preventDefault(); runSearch(); $("#searchInput").blur(); }
+    if (e.key === "Enter") {
+      e.preventDefault();
+      if ((e.ctrlKey || e.metaKey) && readerUI()) askAiFromSearch();
+      else runSearch();
+      $("#searchInput").blur();
+    }
     else if (e.key === "Escape") { $("#searchInput").value = ""; exitSearch(); }
   });
   // 只处理"清空即退出搜索"；有词时不自动搜，等按钮/回车（用户要求的显式搜索）。
@@ -1621,14 +2319,23 @@
 
   $$(".nav[data-nav]").forEach((b) => (b.onclick = () => {
     const v = b.dataset.nav;
+    // v0.4.80: 展开的侧栏是带黑罩的浮层，选了导航项就收起来，别让黑罩留在新视图上。
+    if (readerUI() && prefs.railOpen) setRailOpen(false);
     if (v === "chat") {
       // AI 聊天不是一个视图，是右栏的开关：宽屏收放右栏，窄屏整屏盖出来（显式开关，不再让面板默认盖住页面）
+      if (readerUI()) { toggleAi(); closeDrawer(); return; }
       if (narrow()) { document.body.classList.toggle("chatOpen"); syncTabs(); }
       else { prefs.re = !prefs.re; savePrefs(); applyPrefs(); if (!prefs.re) $("#chatInput").focus(); }
       closeDrawer();
       return;
     }
     closeDrawer();
+    // v0.4.65: 点当前所在的「信息流」不再 setView(= 整表清空重取) —— 想看的内容不会被刷掉。
+    // 只有在搜索态点「信息流」才退出搜索、恢复主信息流。
+    if (v === S.view) {
+      if (v === "feed" && S.q) exitSearch();
+      return;
+    }
     if (v === "msg") return setView("msg");
     setView(v);
   }));
@@ -1811,8 +2518,9 @@
     const box = $("#msgs");
     if (!box) return;
     const only = box.children.length === 1 && box.firstElementChild &&
-                 box.firstElementChild.classList.contains("msg") &&
-                 /告诉 AI 你想看什么样的信息/.test(box.textContent);
+                 (box.firstElementChild.classList.contains("chatWelcome") ||
+                  (box.firstElementChild.classList.contains("msg") &&
+                   /告诉 AI 你想看什么样的信息/.test(box.textContent)));
     if (show && only) {
       box.innerHTML = '<div class="chatHint"><b>AI 还没配置</b>' +
         "<span>不配也能用：信息流按热度排序。配一个 API Key 之后，它能按你的口味挑内容，还能在聊天里改设置。</span>" +
@@ -1820,12 +2528,21 @@
       return;
     }
     if (!show && box.querySelector(".chatHint")) {
-      box.innerHTML = '<div class="msg ai">告诉 AI 你想看什么样的信息</div>';
+      box.innerHTML = chatWelcomeHTML();
     }
+  }
+  function chatWelcomeHTML() {
+    return '<div class="chatWelcome"><div class="cwIcon">' + ic("spark") + '</div><b>要挑什么？</b><span>直接说想看什么，也可以让我改设置、总结信息流。</span><div class="cwChips"><button type="button" data-chat-say="今天有什么值得看的">今天值得看的</button><button type="button" data-chat-say="帮我换个口味">换个口味</button><button type="button" data-chat-say="把信息流改成双栏">改成双栏</button></div></div>';
   }
   $("#msgs").addEventListener("click", (e) => {
     const b = e.target.closest("[data-empty-act]");
-    if (b) onEmptyAct(b.dataset.emptyAct);
+    if (b) { onEmptyAct(b.dataset.emptyAct); return; }
+    const say = e.target.closest("[data-chat-say]");
+    if (say) {
+      const inp = $("#chatInput");
+      if (inp) inp.value = say.dataset.chatSay || "";
+      sendChatStream();
+    }
   });
   $("#btnBack").onclick = () => setView(S.lastList || "feed");
   $("#btnSettings").onclick = () => {
@@ -2068,6 +2785,18 @@
     savePrefs(); applyBg(); renderBgRow(); pushTheme();
   });
   $("#bgDepth").addEventListener("change", savePrefs);
+  $("#bgOpacity").addEventListener("input", (e) => {
+    prefs.bgOpacity = bgPct(e.target.value, 10);
+    $("#bgOpacityVal").textContent = prefs.bgOpacity + "%";
+    savePrefs(); applyBgField();
+  });
+  $("#bgOpacity").addEventListener("change", savePrefs);
+  $("#bgWave").addEventListener("input", (e) => {
+    prefs.bgWave = bgPct(e.target.value, 100);
+    $("#bgWaveVal").textContent = prefs.bgWave + "%";
+    savePrefs(); applyBgField();
+  });
+  $("#bgWave").addEventListener("change", savePrefs);
 
   /* ================= 机器筛选（纯程序规则，先于 AI 执行）================= */
   // 契约来自旧版：读 /api/machine（settings + source_groups + blocked + account_ok）、
@@ -2319,7 +3048,7 @@
       // 框内滚动: 明确告诉用户"后面还有", 光靠滚动条容易被系统悬浮滚动条藏起来
       const hint = $("#mBlHint");
       if (hint) hint.textContent = bl.length
-        ? "共 " + bl.length + " 个账号 · 超出部分在框内上下滚动查看（点名字后面的 × 可单独移除）"
+        ? "共 " + bl.length + " 个账号 │ 超出部分在框内上下滚动查看（点名字后面的 × 可单独移除）"
         : "";
       syncBlFade();
     } catch (e) { toast("读取筛选设置失败：" + e, true); }
@@ -2455,8 +3184,8 @@
     if (b && b.available) {
       const ver = b.version ? " v" + b.version : "";
       const size = (b.size_mb || 0) + " MB";
-      if (b.ready) return "模型状态：智能模型" + ver + " 已加载 · " + size +
-        (b.infer_ms ? " · 最近一批 " + b.infer_ms + " ms" : "");
+      if (b.ready) return "模型状态：智能模型" + ver + " 已加载 │ " + size +
+        (b.infer_ms ? " │ 最近一批 " + b.infer_ms + " ms" : "");
       if (!b.enabled) return "模型状态：智能模型" + ver + " 已安装（" + size + "），开启总开关后加载";
       return "模型状态：智能模型" + ver + " 加载中…" + (b.err ? "；" + b.err : "");
     }
@@ -2530,7 +3259,7 @@
     const pct = (v) => (Number(v || 0) * 100).toFixed(1) + "%";
     const verdict = r.hit ? " → 会拦"
       : (r.picked ? " → 不拦（低于阈值 " + pct(r.thresh) + "）" : " → 不拦（该标签没勾）");
-    const top = (r.top || []).slice(0, 3).map((x) => x.name + " " + pct(x.score)).join(" · ");
+    const top = (r.top || []).slice(0, 3).map((x) => x.name + " " + pct(x.score)).join(" │ ");
     out.textContent = "判成「" + (r.name || r.label) + "」" + pct(r.score) + verdict +
       "；前三：" + top;
   }
@@ -2601,7 +3330,7 @@
     p.io_prefs = ioPrefsSnapshot();          // 界面偏好也存在本机，一并带走
     $("#ioExpText").value = JSON.stringify(p);
     const bl = p.blacklist || {};
-    $("#ioExpHint").textContent = "已生成 " + Object.keys(p.settings || {}).length + " 项设置 · 名单 " +
+    $("#ioExpHint").textContent = "已生成 " + Object.keys(p.settings || {}).length + " 项设置 │ 名单 " +
       (((bl.authors || []).length) + ((bl.keywords || []).length)) + " 条";
   };
   $("#ioExpCopy").onclick = async () => {
@@ -2798,7 +3527,7 @@
     }).join("");
   }
   async function openReader(opt) {
-    const title = opt.tid ? "贴吧 · 站内阅读" : "小黑盒 · 站内阅读";
+    const title = opt.tid ? "贴吧 │ 站内阅读" : "小黑盒 │ 站内阅读";
     openModal(title, '<div class="lbl">正在加载…</div>', []);
     $("#modal").classList.add("wide");
     let d;
@@ -2818,7 +3547,7 @@
       d.floors.forEach((f) => {
         h += '<div class="rdFloor"><div class="rdHead"><b>' + esc(f.author || "匿名") + "</b>" +
           (f.lz ? '<em class="rdLz">楼主</em>' : "") +
-          '<span class="lbl">' + esc(f.time || "") + (f.floor ? " · " + esc(String(f.floor)) + " 楼" : "") + "</span></div>" +
+          '<span class="lbl">' + esc(f.time || "") + (f.floor ? " │ " + esc(String(f.floor)) + " 楼" : "") + "</span></div>" +
           (f.text ? '<div class="rdText">' + esc(f.text) + "</div>" : "") +
           rdImgs(f.images, "rdImg") + "</div>";
       });
@@ -2835,7 +3564,7 @@
             rdImgs(c.images, "rdImg") + "</div>";
         });
       }
-      if (d.author) h = '<div class="lbl">' + esc(d.author) + (d.create_at ? " · " + ago(d.create_at) : "") + "</div>" + h;
+      if (d.author) h = '<div class="lbl">' + esc(d.author) + (d.create_at ? " │ " + ago(d.create_at) : "") + "</div>" + h;
     }
     $("#modal .mbody").innerHTML = h + '<p class="tip">只含首批内容；看全帖点下面的「打开原文」。</p>';
   }
@@ -3326,7 +4055,7 @@
       const box = $("#msgs");
       box.innerHTML = "";
       const msgs = d.messages || [];
-      if (!msgs.length) box.innerHTML = '<div class="msg ai">告诉 AI 你想看什么样的信息</div>';
+      if (!msgs.length) box.innerHTML = chatWelcomeHTML();
       // 没有历史 + 没配 AI：别退回一句发不出话的引导语。
       // （loadStatus 与这里谁先跑不确定，两边都要兜住）
       if (S.aiOn === false) paintChatHint(true);
@@ -3363,7 +4092,8 @@
     // 主题 / 布局 / 封面 / 字号 / 推荐理由 —— 都只是界面偏好, 存 localStorage
     if (/白天|日间|浅色/.test(t)) setPref("theme", "light", "界面模式 → 白天");
     else if (/黑夜|夜间|深色|暗色/.test(t)) setPref("theme", "dark", "界面模式 → 黑夜");
-    if (/大图/.test(t)) setPref("layout", "big", "信息流 → 大图模式");
+    if (/紧凑/.test(t)) setPref("layout", "compact", "信息流 → 紧凑模式");
+    else if (/大图|画廊/.test(t)) setPref("layout", "big", "信息流 → 大图模式");
     else if (/双栏|两栏|两列/.test(t)) setPref("layout", "dual", "信息流 → 双栏");
     else if (/单栏|一栏|单列/.test(t)) setPref("layout", "single", "信息流 → 单栏");
     if (/封面/.test(t)) {
@@ -3417,7 +4147,7 @@
         if (r) {
           if (minEl) minEl.value = String(mn);
           if (folEl) folEl.checked = fol;
-          done.push("直播筛选 → " + (mn > 0 ? "人气 ≥ " + mn : "不限人数") + (fol ? " · 只看关注" : ""));
+          done.push("直播筛选 → " + (mn > 0 ? "人气 ≥ " + mn : "不限人数") + (fol ? " │ 只看关注" : ""));
           liveSaved = true;
         }
       }
@@ -3439,7 +4169,7 @@
   // 现在先请模型理解成结构化改动(带思考强度), 模型不可用/没读懂再退回本地规则。
   const PLAN_LBL = {
     theme: { dark: "界面模式 → 黑夜", light: "界面模式 → 白天" },
-    layout: { single: "信息流 → 单栏", dual: "信息流 → 双栏", big: "信息流 → 大图模式" },
+    layout: { single: "信息流 → 单栏", dual: "信息流 → 双栏", compact: "信息流 → 紧凑模式", big: "信息流 → 大图模式" },
     cover: { s: "封面大小 → 小", m: "封面大小 → 中", l: "封面大小 → 大", xl: "封面大小 → 特大" },
     font: { small: "字体 → 小", medium: "字体 → 中", large: "字体 → 大" },
     reason: { hide: "推荐理由 → 隐藏", show: "推荐理由 → 显示" },
@@ -3489,7 +4219,7 @@
       if (r) {
         if (mnEl) mnEl.value = String(mn);
         if (folEl) folEl.checked = !!fol;
-        done.push("直播筛选 → " + (mn > 0 ? "人气 ≥ " + mn : "不限人数") + (fol ? " · 只看关注" : ""));
+        done.push("直播筛选 → " + (mn > 0 ? "人气 ≥ " + mn : "不限人数") + (fol ? " │ 只看关注" : ""));
         restartFeed();
       }
     }
@@ -3497,7 +4227,7 @@
   }
   // 普通聊天别为了识别"改设置"白等一轮模型：只有命中设置名词/相对调整说法才走 plan，
   // 长句多半是在问问题，也直接进流式回答（原来每句话都要多等 1~3 秒）。
-  const SETTING_HINT = /(设置|主题|黑夜|夜间|深色|暗色|白天|日间|浅色|布局|单栏|双栏|两栏|两列|单列|大图|封面|字号|字体|推荐理由|来源标识|强调色|主色|主题色|配色|占比|百分比|%|换回去|改回来|恢复原样|退回去|调大|调小|变大|变小|大一点|小一点|高一点|低一点|暗一点|亮一点)|(?:直播|关注|人气|观众|占比)[^，。]{0,8}(?:直播|关注|人气|观众|占比|筛选|门槛)/;
+  const SETTING_HINT = /(设置|主题|黑夜|夜间|深色|暗色|白天|日间|浅色|布局|单栏|双栏|两栏|两列|单列|紧凑|大图|画廊|封面|字号|字体|推荐理由|来源标识|强调色|主色|主题色|配色|占比|百分比|%|换回去|改回来|恢复原样|退回去|调大|调小|变大|变小|大一点|小一点|高一点|低一点|暗一点|亮一点)|(?:直播|关注|人气|观众|占比)[^，。]{0,8}(?:直播|关注|人气|观众|占比|筛选|门槛)/;
   function looksLikeSetting(t) {
     const s = String(t || "").trim();
     return s.length <= 80 && SETTING_HINT.test(s);
@@ -3688,14 +4418,14 @@
       // 后端 /api/conv 返回的是 {id}（不是 cid）—— 原来读 r.cid 会拿不到，继续用旧会话
       S.cid = r.id || null;
     } catch (e) { toast("新建对话失败：" + e, true); return; }
-    $("#msgs").innerHTML = '<div class="msg ai">新对话开始了</div>';
+    $("#msgs").innerHTML = chatWelcomeHTML();
     $("#ctxBar").classList.remove("show"); S.ctx = null;
     loadConvs();
   };
   $("#clearChat").onclick = async () => {
     // 真清空：后端也删（原来只清 DOM，刷新回来还在，AI 也还带着旧上下文）
     if (!(await save("/api/chat/clear", { cid: S.cid }, "清空对话"))) return;
-    $("#msgs").innerHTML = '<div class="msg ai">告诉 AI 你想看什么样的信息</div>';
+    $("#msgs").innerHTML = chatWelcomeHTML();
   };
 
   /* ================= 分栏拖动 / 开关 ================= */
@@ -3769,20 +4499,1016 @@
     document.addEventListener("pointermove", move);
     document.addEventListener("pointerup", up);
   });
-  $("#toggleLeft").onclick = () => { prefs.le = !prefs.le; savePrefs(); applyPrefs(); };
-  $("#toggleRight").onclick = () => { prefs.re = !prefs.re; savePrefs(); applyPrefs(); };
+  $("#toggleLeft").onclick = () => {
+    if (narrow()) { document.body.classList.toggle("drawer"); syncRailToggleLabel(); return; }
+    if (readerUI()) { setRailOpen(!prefs.railOpen); return; }
+    prefs.le = !prefs.le; savePrefs(); applyPrefs();
+  };
+  $("#toggleRight").onclick = () => {
+    if (readerUI()) { toggleAi(); return; }
+    prefs.re = !prefs.re; savePrefs(); applyPrefs();
+  };
 
   /* 手机端底部导航 */
   $$("#tabbar button").forEach((b) => (b.onclick = () => {
     const v = b.dataset.v;
     if (v === "chat") { document.body.classList.toggle("chatOpen"); syncTabs(); return; }
     document.body.classList.remove("chatOpen");
-    if (v === "feed") setView("feed");
-    if (v === "live") setView("live");
-    if (v === "panel") setView("history");
+    if (v === "feed") { if (S.view !== "feed") setView("feed"); else if (S.q) exitSearch(); }
+    if (v === "live" && S.view !== "live") setView("live");
+    if (v === "panel" && S.view !== "history") setView("history");
     if (v === "settings") { setView("settings"); document.body.classList.add("drawer"); }
     syncTabs();
   }));
+
+  /* ================= 阅读优先（v0.4.59）=================
+     设计决定见 web/reader.css 头部注释。这里只做交互：
+       - 左侧图标轨 / 浮层侧栏 / 右侧 AI 抽屉 / 专注模式
+       - 阅读面板（点卡片就地读，不直接跳外链）：正文、封面、作者、评论摘要、进度、下一篇
+       - 信息流刊头（日期 / 大标题 / 收录统计）+ 头条卡
+       - 键盘流：j/k o s x / g Esc f ?；可撤销的「不感兴趣 / 屏蔽作者」
+       - 已读、阅读进度、稍后读队列
+     全部只在 prefs.ui !== "classic" 时生效；经典三栏的原有路径原样保留。 */
+  var _lastUi = null;
+  const ITEMS = new Map();          // key -> 条目对象（阅读面板 / 简报点开需要完整字段）
+  const ITEMS_MAX = 2500;
+  function rememberItem(it) {
+    if (!it || !it.key) return it;
+    if (ITEMS.has(it.key)) ITEMS.delete(it.key);
+    ITEMS.set(it.key, it);
+    if (ITEMS.size > ITEMS_MAX) ITEMS.delete(ITEMS.keys().next().value);
+    return it;
+  }
+  function rememberItems(list) { (list || []).forEach(rememberItem); }
+  function hueOf(s) {
+    let h = 0;
+    s = String(s || "");
+    for (let i = 0; i < s.length; i++) h = (h * 31 + s.charCodeAt(i)) >>> 0;
+    return h % 360;
+  }
+  const PLAT_CLS = (p) => (p === "贴吧" ? "tb" : p === "小黑盒" ? "xhh" : (p === "B站直播" || p === "直播") ? "live" : "bili");
+  function itemOf(card) {
+    const k = card && card.dataset ? card.dataset.key : "";
+    let it = k ? ITEMS.get(k) : null;
+    if (!it && card) {
+      const t = card.querySelector("h3 .t");
+      it = { key: k, title: t ? t.textContent : "", author: card.dataset.author || "",
+             platform: card.dataset.plat || "B站", url: card.dataset.url || "",
+             desc: (card.querySelector(".desc") || {}).textContent || "",
+             cover: (function (im) { return im ? (im.getAttribute("src") || im.getAttribute("data-src") || "") : ""; })(card.querySelector(".thumb img")) };
+    }
+    return it || null;
+  }
+  function cardByKey(key) {
+    if (!key) return null;
+    const cards = $$("#list .card");
+    for (let i = 0; i < cards.length; i++) if (cards[i].dataset.key === key) return cards[i];
+    return null;
+  }
+  function syncSaveUI(key, on) {
+    if (!key) return;
+    if (!S.savedOn) S.savedOn = new Set();
+    if (on) S.savedOn.add(key); else S.savedOn.delete(key);
+    $$('#list .card[data-key="' + CSS.escape(key) + '"] [data-act="save"]').forEach((b) => b.classList.toggle("on", !!on));
+    const rs = $("#rdSave");
+    if (rs && RD.key === key) rs.classList.toggle("on", !!on);
+  }
+
+  /* ---------- 已读 / 阅读进度 ---------- */
+  const READ_KEY = "msx-read-v1", PROG_KEY = "msx-progress-v1";
+  function lsObj(k) { try { return JSON.parse(localStorage.getItem(k) || "{}") || {}; } catch (e) { return {}; } }
+  function lsSet(k, o) { try { localStorage.setItem(k, JSON.stringify(o)); } catch (e) {} }
+  function isRead(key) { return !!(key && lsObj(READ_KEY)[key]); }
+  function markRead(key) {
+    if (!key) return;
+    const m = lsObj(READ_KEY);
+    if (!m[key]) {
+      m[key] = Date.now();
+      const ks = Object.keys(m);
+      if (ks.length > 4000) ks.sort((a, b) => m[a] - m[b]).slice(0, ks.length - 3000).forEach((x) => delete m[x]);
+      lsSet(READ_KEY, m);
+    }
+    const c = cardByKey(key);
+    if (c) { c.classList.add("read"); c.classList.remove("unread"); }
+    syncFeedHead();
+  }
+  function applyReadState() {
+    const m = lsObj(READ_KEY);
+    $$("#list .card").forEach((c) => {
+      const on = !!m[c.dataset.key];
+      c.classList.toggle("read", on);
+      c.classList.toggle("unread", !on);
+    });
+    decorateStream();
+    syncFeedHead();
+  }
+  let _progSaveT = 0, _progDirty = {};
+  function saveProgress(key, pct) {
+    if (!key) return;
+    _progDirty[key] = Math.max(0, Math.min(1, pct));
+    if (Date.now() - _progSaveT < 500) return;
+    flushProgress();
+  }
+  function flushProgress() {
+    _progSaveT = Date.now();
+    if (!Object.keys(_progDirty).length) return;
+    const m = lsObj(PROG_KEY);
+    Object.keys(_progDirty).forEach((k) => { m[k] = _progDirty[k]; });
+    _progDirty = {};
+    lsSet(PROG_KEY, m);
+  }
+  function getProgress(key) { const v = lsObj(PROG_KEY)[key]; return typeof v === "number" ? v : 0; }
+
+  /* ---------- AI 副驾抽屉 / 侧栏 / 专注模式 ---------- */
+  function setAiOpen(on, focus) {
+    on = !!on;
+    if (readerUI()) {
+      prefs.aiOpen = on;
+      savePrefs();
+      document.body.classList.toggle("ai-open", on);
+      document.body.classList.toggle("chatOpen", on && narrow());
+      const b = $("#btnAiDrawer"); if (b) b.classList.toggle("on", on);
+    } else {
+      prefs.re = !on; savePrefs(); applyPrefs();
+    }
+    if (on && focus !== false) { const ci = $("#chatInput"); if (ci) setTimeout(() => ci.focus(), 60); }
+  }
+  function toggleAi() { setAiOpen(readerUI() ? !prefs.aiOpen : !!prefs.re); }
+  function setRailOpen(on) {
+    if (!readerUI()) return;
+    prefs.railOpen = !!on; savePrefs(); applyPrefs();
+  }
+
+  /* v0.4.64: 阅读布局里真正能滚的是 #list / #svDetail / #msgBody / #liveBody。
+     鼠标停在顶栏、两侧留白、收起后的图标轨或刊头上时，轮子没有可滚的祖先，
+     整页就像“卡住”一样；这里把这些轮子事件转给当前可见的内容滚动区。
+     展开的侧栏、AI 抽屉、阅读面板自己还能滚时保持原生滚动，不抢。 */
+  function readerScrollBox() {
+    const ids = ["#list", "#svDetail", "#msgBody", "#liveBody"];
+    for (let i = 0; i < ids.length; i++) {
+      const el = $(ids[i]);
+      if (el && el.offsetParent !== null && el.scrollHeight > el.clientHeight + 1) return el;
+    }
+    return null;
+  }
+  function wheelCanScroll(el, dy) {
+    for (; el && el !== document.documentElement; el = el.parentElement) {
+      if (!(el instanceof Element)) break;
+      const oy = getComputedStyle(el).overflowY;
+      if ((oy === "auto" || oy === "scroll") && el.scrollHeight > el.clientHeight + 1) {
+        if (dy > 0 ? (el.scrollTop + el.clientHeight < el.scrollHeight - 1) : (el.scrollTop > 0)) return true;
+      }
+    }
+    return false;
+  }
+  document.addEventListener("wheel", (e) => {
+    if (!readerUI() || e.defaultPrevented || e.ctrlKey || !e.deltaY) return;
+    if (Math.abs(e.deltaY) < Math.abs(e.deltaX)) return;
+    const t = e.target && e.target.nodeType === 1 ? e.target : document.elementFromPoint(e.clientX, e.clientY);
+    if (!t) return;
+    // v0.4.65: 鼠标在侧边栏上时滚轮不驱动信息流（栏内自己能滚就原生滚，不能滚就停住）。
+    if (t.closest("#railLeft, #railRight, #readerPanel, #mask, .modal, #kbdHelp, #intro, #focusExit")) return;
+    const box = readerScrollBox();
+    if (!box || box.contains(t)) return;      // 已在实际滚动区里：走原生滚动
+    if (wheelCanScroll(t, e.deltaY)) return;  // 展开侧栏 / 其它独立滚动区：让它自己滚
+    let dy = e.deltaY;
+    if (e.deltaMode === 1) dy *= 16;
+    else if (e.deltaMode === 2) dy *= box.clientHeight;
+    box.scrollTop += dy;
+    e.preventDefault();
+  }, { passive: false });
+  function setFocusMode(on) {
+    if (!readerUI()) return;
+    prefs.focus = !!on;
+    if (on) prefs.railOpen = false;
+    savePrefs(); applyPrefs();
+  }
+  function askAiAbout(title, key) {
+    if (key) {
+      S.ctx = { key: key, title: title || "" };
+      $("#ctxBar").classList.add("show");
+      $("#ctxTitle").textContent = "正在针对：《" + (title || "") + "》";
+      save("/api/chat/ctx", { cid: S.cid, key: key, title: title || "" }, "设置上下文");
+    }
+    setAiOpen(true, true);
+  }
+
+  /* ---------- 信息流刊头 / 头条卡 ---------- */
+  const WD_CN = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"];
+  const WD_EN = ["SUN", "MON", "TUE", "WED", "THU", "FRI", "SAT"];
+  function syncFeedHead() {
+    const box = $("#feedHead"); if (!box) return;
+    const show = readerUI() && S.view === "feed" && !S.q;
+    box.hidden = !show;
+    if (!show) return;
+    const d = new Date();
+    const m = d.getMonth() + 1, day = d.getDate();
+    const pad2 = (n) => String(n).padStart(2, "0");
+    const kk = $("#fhKicker");
+    // 真实日期 + 星期，字段按终末地的数字排法（2026.12.16 // WED）；不编造数字。
+    if (kk) kk.textContent = d.getFullYear() + "." + pad2(m) + "." + pad2(day) + " // " + WD_EN[d.getDay()];
+    const cards = $$("#list .card");
+    let total = 0, read = 0;
+    cards.forEach((c) => {
+      if (c.classList.contains("live")) return;
+      total++;
+      if (c.classList.contains("read")) read++;
+    });
+    const cnt = $("#fhCount");
+    if (cnt) cnt.textContent = total ? ("ITEMS " + pad2(total) + " // READ " + pad2(read)) : "";
+  }
+  // 头条卡：舒适模式（单栏/双栏）下把第一条带封面的内容做成大图头条，给阅读流一个视觉锚点。
+  function decorateStream() {
+    const list = $("#list"); if (!list) return;
+    const okHero = !list.classList.contains("compact") && !list.classList.contains("big") && S.view !== "live";
+    let done = false;
+    $$("#list .card").forEach((c) => {
+      const hero = okHero && !done && !c.classList.contains("live") && !c.classList.contains("dismissed") && !c.classList.contains("text");
+      c.classList.toggle("hero", hero);
+      if (hero) done = true;
+    });
+    fitAllActs();
+  }
+
+  /* ---------- 阅读面板 ---------- */
+  const RD = { open: false, key: "", item: null, seq: 0 };
+  const RD_THREAD = {};
+  let rdScrollRaf = 0;
+  function platDot(plat) { return '<i class="dot ' + PLAT_CLS(plat) + '"></i>'; }
+  function statBits(it) {
+    const bits = [];
+    const plat = it.platform || "B站";
+    if (plat === "B站直播" || it.is_live) bits.push("人气 " + fmt(it.views));
+    else if (it.views_known !== false && it.views != null) bits.push("播放 " + fmt(it.views));
+    if (it.danmaku != null) bits.push("弹 " + fmt(it.danmaku));
+    if (it.reply != null) bits.push("评 " + fmt(it.reply));
+    if (it.pubdate) bits.push(ago(it.pubdate));
+    return bits;
+  }
+  function rdSkeleton() {
+    return '<div class="rdSk w90"></div><div class="rdSk w70"></div><div class="rdSk"></div><div class="rdSk w90"></div><div class="rdSk w55"></div>';
+  }
+  function renderReaderHead(it) {
+    const plat = it.platform || "B站";
+    const meta = $("#rdTopMeta");
+    if (meta) meta.innerHTML = platDot(plat) + "<span>" + esc(plat) + '</span><span class="sep">│</span><span>' + esc(it.author || "用户") + "</span>";
+    const sv = $("#rdSave");
+    if (sv) sv.classList.toggle("on", !!(S.savedOn && S.savedOn.has(it.key)));
+  }
+  function paintProgress(key) {
+    const sc = $("#rdScroll"), bar = $("#rdProgressBar");
+    if (!sc || !bar) return 0;
+    const max = Math.max(0, sc.scrollHeight - sc.clientHeight);
+    const pct = max > 0 ? Math.max(0, Math.min(1, sc.scrollTop / max)) : 1;
+    bar.style.width = (pct * 100).toFixed(1) + "%";
+    if (key && RD.open && key === RD.key) {
+      saveProgress(key, pct);
+      if (pct >= 0.9) markRead(key);
+    }
+    return pct;
+  }
+  async function loadReaderThread(it, seq, after) {
+    const plat = it.platform || "B站";
+    const url = it.url || "";
+    const tid = plat === "贴吧" ? ((url.match(/\/p\/(\d+)/) || [])[1] || it.tid || "") : "";
+    const xlid = plat === "小黑盒" ? (it.xlid || (url.match(/bbs\/link\/([0-9A-Za-z]+)/) || [])[1] || "") : "";
+    const box = $("#rdThread");
+    if (!box) return;
+    if (!tid && !xlid) {
+      box.innerHTML = '<p class="rdText dim">这条帖子没有可站内解析的正文，点「打开原文」查看。</p>';
+      if (after) after();
+      return;
+    }
+    const cacheKey = plat + ":" + (tid || xlid);
+    let d = RD_THREAD[cacheKey];
+    try {
+      if (!d) {
+        d = await api(tid ? "/api/tieba/thread?tid=" + encodeURIComponent(tid) : "/api/xhh/thread?link_id=" + encodeURIComponent(xlid));
+        if (d && d.ok) RD_THREAD[cacheKey] = d;
+      }
+    } catch (e) { d = { ok: false, error: String(e) }; }
+    if (RD.seq !== seq) return;
+    const b = $("#rdThread");
+    if (!b) return;
+    if (!d || !d.ok) {
+      b.innerHTML = '<p class="rdText dim">站内正文加载失败：' + esc((d && d.error) || "未知错误") + '，可点「打开原文」查看。</p>';
+      if (after) after();
+      return;
+    }
+    let h = "";
+    if (d.floors) {
+      h += '<div class="rdSub">帖子内容</div>';
+      d.floors.forEach((f) => {
+        h += '<div class="rdFloor"><div class="rdHead"><b>' + esc(f.author || "匿名") + "</b>" +
+          (f.lz ? '<em class="rdLz">楼主</em>' : "") +
+          '<span style="font-size:11px;color:var(--fg3)">' + esc(f.time || "") + (f.floor ? " │ " + esc(String(f.floor)) + " 楼" : "") + "</span></div>" +
+          (f.text ? '<div class="rdText">' + esc(f.text) + "</div>" : "") + rdImgs(f.images, "rdImg") + "</div>";
+      });
+    } else {
+      if (d.content) h += '<div class="rdText">' + esc(d.content) + "</div>";
+      h += rdImgs(d.images, "rdImg");
+      const cs = d.comments || [];
+      if (cs.length) {
+        h += '<div class="rdSub">评论 ' + (d.comment_total || cs.length) + "</div>";
+        cs.forEach((c) => {
+          h += '<div class="rdFloor"><div class="rdHead"><b>' + esc(c.author || "匿名") + "</b>" +
+            (c.create_at ? '<span style="font-size:11px;color:var(--fg3)">' + ago(c.create_at) + "</span>" : "") + "</div>" +
+            (c.text ? '<div class="rdText">' + esc(c.text) + "</div>" : "") + rdImgs(c.images, "rdImg") + "</div>";
+        });
+      }
+    }
+    h += '<p class="rdText dim" style="margin-top:14px;font-size:11px">只含首批内容；看全帖点「打开原文」。</p>';
+    b.innerHTML = h;
+    if (after) after();
+  }
+  function renderReaderBody(it, seq) {
+    const art = $("#rdArticle");
+    if (!art) return;
+    const plat = it.platform || "B站";
+    const isLive = plat === "B站直播" || it.is_live;
+    const cover = it.cover || (it.covers && it.covers[0]) || "";
+    const hue = hueOf(it.key || it.title || "");
+    const bits = statBits(it);
+    let h = "";
+    if (cover) {
+      h += '<div class="rdHero" style="--ph:' + hue + '"><img loading="eager" decoding="async" referrerpolicy="no-referrer" src="' + esc(cover) +
+        '" alt="" onload="this.classList.add(\'ok\')" onerror="this.remove()"></div>';
+    }
+    h += '<div class="rdEyebrow">// READING</div>';
+    h += '<h1 class="rdH1">' + esc(it.title || "") + "</h1>";
+    h += '<div class="rdTri" aria-hidden="true"><i></i><i></i><i></i></div>';
+    h += '<div class="rdMeta">' + platDot(plat) + "<span>" + esc(plat) + '</span><span class="sep">│</span><span>' + esc(it.author || "用户") + "</span>" +
+      (bits.length ? '<span class="sep">│</span><span>' + esc(bits.join(" │ ")) + "</span>" : "") + "</div>";
+    if (it.reason) h += '<div class="rdWhy">' + ic("bulb", "xs") + "<span>" + esc(it.reason) + "</span></div>";
+    h += '<div class="rdBody" id="rdBody">';
+    if (isLive) {
+      h += '<p class="rdText">这是一场正在进行的直播' + (it.tname ? "（" + esc(it.tname) + "）" : "") + "，点「打开原文」进入直播间。</p>";
+    } else if (plat === "贴吧" || plat === "小黑盒") {
+      if (hasBody(it.desc)) h += '<p class="rdText">' + esc(it.desc) + "</p>";
+      h += '<div id="rdThread">' + rdSkeleton() + "</div>";
+    } else if (hasBody(it.desc)) {
+      String(it.desc).split(/\n+/).map((x) => x.trim()).filter(Boolean).forEach((p) => { h += '<p class="rdText">' + esc(p) + "</p>"; });
+    } else {
+      h += '<p class="rdText dim">这条内容没有简介。点右上角「打开原文」查看完整内容。</p>';
+    }
+    h += "</div>";
+    h += '<div class="rdFoot"><button type="button" class="rdOpenBig" data-rd="open">' + ic("external") + "<span>打开原文</span></button>" +
+      '<span class="rdFootHint">O 打开原文 │ S 收藏 │ J / K 切换</span></div>';
+    art.innerHTML = h;
+    const pct = getProgress(it.key);
+    const restore = () => {
+      if (RD.seq !== seq) return;
+      const sc = $("#rdScroll");
+      if (!sc) return;
+      const max = sc.scrollHeight - sc.clientHeight;
+      if (pct > 0.05 && pct < 0.95 && max > 40) sc.scrollTop = Math.round(max * pct);
+      paintProgress(it.key);
+    };
+    requestAnimationFrame(restore);
+    if (plat === "贴吧" || plat === "小黑盒") loadReaderThread(it, seq, restore);
+  }
+  function openReaderPanel(x, opt) {
+    // v0.4.67: 阅读面板已停用。旧调用点（历史缓存 DOM / 快捷入口）一律直接打开原文，
+    // 兼容 opt.tid/lid 的旧站内帖入口也只走 openReader，不再显示右侧阅读面板。
+    if (opt && (opt.tid || opt.lid)) { openReader(opt); return; }
+    if (x && x.dataset) { openCardItem(x); return; }
+    if (x && x.url) { if (x.key) markRead(x.key); openItem(x.key, x.url, x.title || ""); }
+  }
+  function closeReaderPanel() {
+    if (!RD.open) return;
+    RD.open = false; RD.seq++;
+    flushProgress();
+    document.body.classList.remove("reader-open");
+    const panel = $("#readerPanel"); if (panel) panel.setAttribute("aria-hidden", "true");
+  }
+  async function readerToggleSave() {
+    const it = RD.item; if (!it) return;
+    const on = !(S.savedOn && S.savedOn.has(it.key));
+    if (!(await save("/api/saved", { key: it.key, kind: "fav", remove: !on }, "收藏"))) return;
+    syncSaveUI(it.key, on);
+    toast(on ? "已收藏" : "已取消收藏");
+  }
+  function readerOpenOriginal() {
+    const it = RD.item; if (!it) return;
+    if (!it.url) { toast("这条内容没有原文链接", true); return; }
+    openItem(it.key, it.url, it.title || "");
+  }
+  function readerStep(dir) {
+    if (!RD.item) return;
+    const cards = visibleCards();
+    const cur = cardByKey(RD.key);
+    const idx = cur ? cards.indexOf(cur) : -1;
+    let next = null;
+    if (idx >= 0) next = cards[idx + dir];
+    if (!next) { toast(dir > 0 ? "已经是最后一条了" : "已经是第一条了"); return; }
+    next.scrollIntoView({ block: "center", behavior: "smooth" });
+    openReaderPanel(next);
+  }
+
+  /* ---------- 选择 / 动作 / 可撤销 ---------- */
+  function visibleCards() {
+    return $$("#list .card").filter((c) => c.style.display !== "none" && !c.classList.contains("dismissed"));
+  }
+  function selectCard(card, scroll) {
+    $$("#list .card.sel").forEach((c) => {
+      if (c !== card) { c.classList.remove("sel"); syncActsCard(c); }
+    });
+    if (!card) { S.selKey = ""; return; }
+    card.classList.add("sel");
+    S.selKey = card.dataset.key || "";
+    syncActsCard(card);
+    if (scroll) card.scrollIntoView({ block: "nearest" });
+  }
+  function selectedCard() {
+    if (S.selKey) {
+      const c = cardByKey(S.selKey);
+      if (c && !c.classList.contains("dismissed")) return c;
+    }
+    return null;
+  }
+  function moveSel(delta) {
+    const cards = visibleCards(); if (!cards.length) return;
+    const cur = selectedCard();
+    let idx = cur ? cards.indexOf(cur) : -1;
+    if (idx < 0) idx = delta > 0 ? 0 : cards.length - 1;
+    else idx = Math.max(0, Math.min(cards.length - 1, idx + delta));
+    selectCard(cards[idx], true);
+  }
+  // v0.4.83(用户要求): 收起 ⋮ 面板时把卡片的选中态一起撤掉 —— 点过 ⋮ 之后按钮一直拿着
+  // 焦点（:focus-within 高亮 + 左侧 trace）或键盘选中的 .sel 会一直留着，看着像还选着。
+  function clearCardSel(card) {
+    if (!card) return;
+    if (card.classList.contains("sel")) {
+      card.classList.remove("sel");
+      if (S.selKey && card.dataset.key === S.selKey) S.selKey = "";
+    }
+    const ae = document.activeElement;
+    if (ae && ae !== document.body && card.contains(ae) && typeof ae.blur === "function") ae.blur();
+  }
+  function closeCardMore(except) {
+    $$("#list .card.more-open").forEach((c) => {
+      if (c === except) return;
+      c.classList.remove("more-open");
+      const kb = c.querySelector(".cardKebab");
+      if (kb) kb.setAttribute("aria-expanded", "false");
+      clearCardSel(c);
+      syncActsCard(c);
+    });
+  }
+  async function toggleCardSave(card) {
+    const key = card.dataset.key; if (!key) return;
+    const on = !(S.savedOn && S.savedOn.has(key));
+    if (!(await save("/api/saved", { key: key, kind: "fav", remove: !on }, "收藏"))) return;
+    syncSaveUI(key, on);
+  }
+  function toastAction(msg, label, cb, ms, onExpire) {
+    const wrap = $("#toastWrap"); if (!wrap) return;
+    const el = document.createElement("div");
+    el.className = "toast undo";
+    el.innerHTML = "<span>" + esc(msg) + '</span><button type="button">' + esc(label) + "</button>";
+    let done = false;
+    const close = () => { if (done) return; done = true; clearTimeout(t); el.remove(); };
+    const t = setTimeout(() => { close(); if (onExpire) onExpire(); }, ms || 6000);
+    el.querySelector("button").onclick = async () => {
+      if (done) return;
+      done = true; clearTimeout(t); el.remove();
+      try { await cb(); } catch (e) {}
+    };
+    wrap.appendChild(el);
+    while (wrap.children.length > 3) wrap.firstElementChild.remove();
+  }
+  async function readerDislike(card) {
+    const key = card.dataset.key; if (!key) return;
+    if (!(await save("/api/feedback", { key: key, action: "dislike" }, "记录不喜欢"))) return;
+    card.dataset.dismiss = "已隐藏，会减少这类内容";
+    card.classList.add("dismissed");
+    closeCardMore();
+    syncActsCard(card);
+    decorateStream(); syncFeedHead();
+    toastAction("已标记「不感兴趣」，会减少这类内容", "撤销", async () => {
+      card.classList.remove("dismissed");
+      delete card.dataset.dismiss;
+      syncActsCard(card);
+      decorateStream(); syncFeedHead();
+      await save("/api/feedback", { key: key, action: "undodislike" }, "撤销");
+    }, 6000, () => {
+      if (card.classList.contains("dismissed")) { card.remove(); decorateStream(); syncFeedHead(); syncGalleryGroups(); }
+    });
+  }
+  async function readerBlock(card) {
+    const author = card.dataset.author || ""; if (!author) return;
+    if (!(await save("/api/blacklist", { kind: "author", value: author }, "屏蔽作者"))) return;
+    const targets = $$('.card[data-author="' + CSS.escape(author) + '"]');
+    targets.forEach((c) => { c.dataset.dismiss = "已屏蔽作者：" + author; c.classList.add("dismissed"); syncActsCard(c); });
+    closeCardMore();
+    decorateStream(); syncFeedHead();
+    toastAction("已屏蔽作者「" + author + "」", "撤销", async () => {
+      targets.forEach((c) => { c.classList.remove("dismissed"); delete c.dataset.dismiss; syncActsCard(c); });
+      decorateStream(); syncFeedHead();
+      await save("/api/blacklist", { kind: "author", value: author, remove: true }, "撤销屏蔽");
+      loadBlacklist();
+    }, 6000, () => { targets.forEach((c) => { if (c.classList.contains("dismissed")) c.remove(); }); decorateStream(); syncFeedHead(); syncGalleryGroups(); });
+    loadBlacklist();
+  }
+
+  /* ---------- 骨架 / 错误态 ---------- */
+  function renderSkeleton(cap) {
+    let h = '<div class="empty loading">';
+    for (let i = 0; i < 6; i++) {
+      h += '<div class="skRow"><div class="skThumb"></div><div class="skCol">' +
+        '<i class="skL w90"></i><i class="skL w70"></i><i class="skL w40"></i></div></div>';
+    }
+    if (cap) h += '<div class="skCap">' + esc(cap) + "</div>";
+    return h + "</div>";
+  }
+  function renderLoadError(msg) {
+    return '<div class="empty em err">' + ic("inbox") + '<b class="emTitle">加载失败</b>' +
+      '<span class="emDesc">' + esc(msg || "连不上本机服务，或者后端暂时出错。") + "</span>" +
+      '<button type="button" class="emAct" data-empty-act="refresh">重试</button></div>';
+  }
+
+  /* ---------- 收藏 / 稍后读 ---------- */
+  function syncListTabs() {
+    const tabs = $("#listTabs"); if (!tabs) return;
+    const show = readerUI() && S.view === "saved";
+    tabs.hidden = !show;
+    if (show) {
+      const kind = S.savedKind || "fav";
+      $$("#listTabs button").forEach((b) => b.classList.toggle("on", b.dataset.kind === kind));
+    }
+  }
+  $$("#listTabs button").forEach((b) => (b.onclick = () => {
+    S.savedKind = b.dataset.kind;
+    syncListTabs();
+    S.offset = 0; S.done = false;
+    loadFeed(false);
+  }));
+
+  /* ---------- 命令栏自然语言筛选 ---------- */
+  const NLQ_HINT = /(的|了|吗|呢|吧|想|要|找|推荐|最近|今天|只看|不要|除了|类似|相关|帮我|有没有|什么|怎么|为什么|值得|适合|一点|一些|那种|这种|视频|内容|信息)/;
+  function looksNaturalQuery(q) {
+    const s = String(q || "").trim();
+    if (!s || !S.aiOn) return false;
+    if (s.length < 6) return false;
+    if (/^https?:\/\//i.test(s) || /BV[0-9A-Za-z]{8,}/.test(s)) return false;
+    return /\s/.test(s) || NLQ_HINT.test(s);
+  }
+  function askAiFromSearch() {
+    const q = ($("#searchInput").value || "").trim();
+    if (!q) return;
+    if (!S.aiOn) { toast("AI 未配置，已按关键词搜索", true); runSearchPlain(); return; }
+    setAiOpen(true, false);
+    const inp = $("#chatInput");
+    if (inp) inp.value = q;
+    sendChatStream();
+  }
+
+  /* ---------- 按钮接线 ---------- */
+  const vSwitch = $("#viewSwitch");
+  if (vSwitch) vSwitch.addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-layout]"); if (!b) return;
+    const l = b.dataset.layout;
+    prefs.layout = (l === "single" && prefs.layout === "dual") ? "dual" : l;
+    savePrefs(); applyPrefs();
+    const el = $("#list"); if (el) el.scrollTop = 0;
+  });
+  const bAiDrawer = $("#btnAiDrawer"); if (bAiDrawer) bAiDrawer.onclick = () => toggleAi();
+  const bFocus = $("#btnFocus"); if (bFocus) bFocus.onclick = () => setFocusMode(!prefs.focus);
+  const fExit = $("#focusExit"); if (fExit) fExit.onclick = () => setFocusMode(false);
+  const kbdClose = $("#kbdClose"); if (kbdClose) kbdClose.onclick = () => { const h = $("#kbdHelp"); if (h) h.hidden = true; };
+  const kbdHelp = $("#kbdHelp");
+  if (kbdHelp) kbdHelp.addEventListener("click", (e) => { if (e.target === kbdHelp) kbdHelp.hidden = true; });
+  const rdSaveBtn = $("#rdSave"); if (rdSaveBtn) rdSaveBtn.onclick = () => readerToggleSave();
+  const rdAskBtn = $("#rdAsk"); if (rdAskBtn) rdAskBtn.onclick = () => { const it = RD.item; if (it) askAiAbout(it.title || "", it.key); };
+  const rdOpenBtn = $("#rdOpen"); if (rdOpenBtn) rdOpenBtn.onclick = () => readerOpenOriginal();
+  const rdNextBtn = $("#rdNext"); if (rdNextBtn) rdNextBtn.onclick = () => readerStep(1);
+  const rdCloseBtn = $("#rdClose"); if (rdCloseBtn) rdCloseBtn.onclick = () => closeReaderPanel();
+  const rdMaskEl = $("#readerMask"); if (rdMaskEl) rdMaskEl.onclick = () => closeReaderPanel();
+  const rdArtEl = $("#rdArticle");
+  if (rdArtEl) rdArtEl.addEventListener("click", (e) => {
+    if (e.target.closest('[data-rd="open"]')) readerOpenOriginal();
+  });
+  const rdScrollEl = $("#rdScroll");
+  if (rdScrollEl) rdScrollEl.addEventListener("scroll", () => {
+    if (!RD.open || rdScrollRaf) return;
+    rdScrollRaf = requestAnimationFrame(() => { rdScrollRaf = 0; if (RD.open) paintProgress(RD.key); });
+  }, { passive: true });
+  // 点卡片外面任意处：收起「…」更多菜单；展开的小卡里点到面板 / ⋮ 之外（封面、标题）也收起
+  document.addEventListener("click", (e) => {
+    if (!e.target || !e.target.closest) return;
+    const openCard = e.target.closest(".card.more-open");
+    if (openCard && (e.target.closest(".acts") || e.target.closest(".cardKebab"))) return;
+    closeCardMore();
+  }, true);
+
+  /* ---------- 键盘流 ---------- */
+  let gPending = 0;
+  document.addEventListener("keydown", (e) => {
+    if (!readerUI()) return;
+    const t = e.target || {};
+    const tag = (t.tagName || "").toUpperCase();
+    const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || t.isContentEditable;
+    const mod = e.ctrlKey || e.metaKey;
+    if (mod && !e.altKey && !e.shiftKey) {
+      const mk = (e.key || "").toLowerCase();
+      if (mk === "k") { e.preventDefault(); toggleAi(); return; }
+      if (mk === "b") {
+        e.preventDefault();
+        if (narrow()) { document.body.classList.toggle("drawer"); syncRailToggleLabel(); }
+        else setRailOpen(!prefs.railOpen);
+        return;
+      }
+      if (mk === "enter" && t.id === "searchInput") { e.preventDefault(); askAiFromSearch(); return; }
+      return;
+    }
+    if (typing || e.altKey) return;
+    const key = e.key || "";
+    const k = key.toLowerCase();
+    const help = $("#kbdHelp");
+    if (help && !help.hidden) {
+      if (key === "Escape" || key === "?") { e.preventDefault(); help.hidden = true; }
+      return;
+    }
+    if ($("#mask").classList.contains("show")) return;
+    if ($("#intro") && !$("#intro").hidden) return;
+    if (gPending && Date.now() - gPending < 1200) {
+      gPending = 0;
+      if (k === "f") {
+        e.preventDefault();
+        if (S.view !== "feed") setView("feed");
+        else if (S.q) exitSearch();
+        return;
+      }
+      if (k === "h") { e.preventDefault(); setView("history"); return; }
+      if (k === "s") { e.preventDefault(); setView("saved"); return; }
+      if (k === "l") { e.preventDefault(); setView("live"); return; }
+      if (k === "m") { e.preventDefault(); setView("msg"); return; }
+      if (k === ",") { e.preventDefault(); goSettings("general"); return; }
+      if (k === "g") { e.preventDefault(); const l = $("#list"); if (l) l.scrollTop = 0; return; }
+      return;
+    }
+    if (key === "g") { gPending = Date.now(); return; }
+    if (key === "Escape") {
+      if (RD.open) { e.preventDefault(); closeReaderPanel(); return; }
+      if (prefs.focus) { e.preventDefault(); setFocusMode(false); return; }
+      if (prefs.aiOpen) { e.preventDefault(); setAiOpen(false); return; }
+      if (prefs.railOpen) { e.preventDefault(); setRailOpen(false); return; }
+      if ($("#list .card.more-open")) { e.preventDefault(); closeCardMore(); return; }
+      if (S.selKey) { e.preventDefault(); selectCard(null); return; }
+      return;
+    }
+    if (k === "/") {
+      e.preventDefault();
+      const si = $("#searchInput"); if (si) { si.focus(); si.select(); }
+      return;
+    }
+    if (key === "?") { e.preventDefault(); if (help) help.hidden = false; return; }
+    if (k === "f") { e.preventDefault(); setFocusMode(!prefs.focus); return; }
+    if (k === "j" || key === "ArrowDown") {
+      if (RD.open) { e.preventDefault(); readerStep(1); return; }
+      if (S.view === "feed" || S.view === "history" || S.view === "saved") { e.preventDefault(); moveSel(1); }
+      return;
+    }
+    if (k === "k" || key === "ArrowUp") {
+      if (RD.open) { e.preventDefault(); readerStep(-1); return; }
+      if (S.view === "feed" || S.view === "history" || S.view === "saved") { e.preventDefault(); moveSel(-1); }
+      return;
+    }
+    if (k === "o" || key === "Enter") {
+      if (RD.open) { if (k === "o") { e.preventDefault(); readerOpenOriginal(); } return; }
+      const c = selectedCard();
+      if (c) { e.preventDefault(); openCardItem(c); }
+      return;
+    }
+    if (k === "s") {
+      if (RD.open) { e.preventDefault(); readerToggleSave(); return; }
+      const c = selectedCard();
+      if (c) { e.preventDefault(); toggleCardSave(c); }
+      return;
+    }
+    if (k === "x") {
+      if (RD.open) {
+        e.preventDefault();
+        const c = cardByKey(RD.key);
+        if (c) { readerDislike(c); closeReaderPanel(); }
+        return;
+      }
+      const c = selectedCard();
+      if (c) { e.preventDefault(); readerDislike(c); }
+      return;
+    }
+  });
+
+  // 图标轨悬停标签：从按钮文字取（去掉徽标数字与 .rl）
+  (function initRailTips() {
+    $$("#railLeft .nav").forEach((b) => {
+      if (b.dataset.tip) return;
+      if (b.dataset.src) { b.dataset.tip = b.dataset.src; return; }
+      const clone = b.cloneNode(true);
+      clone.querySelectorAll(".badge, .rl").forEach((x) => x.remove());
+      const tip = (clone.textContent || "").trim();
+      if (tip) b.dataset.tip = tip;
+    });
+  })();
+
+  /* ================= v0.4.77 互动背景：正交投影的水晶硬盘阵列 ================= */
+  // 视角固定 → 用正交投影：每枚硬盘只贴一张预缩放好的精灵图（web/bg_drive_*.png），逐帧只做
+  // 整数 1:1 拷贝（drawImage 到设备像素），不再逐角透视/仿射，比透视版省一大截。
+  //   - 高度场 = 2D 值噪声（两层 fBm，v0.4.84 用户要求）：初始相位 0 就自带起伏，
+  //     不再用同心涟漪；平滑压平成平台质感。
+  //   - v0.4.82: 不跟随鼠标。v0.4.84: 滚轮直接推进噪声偏移。
+  //   - v0.4.85(用户要求): 滚轮推进带 0.05s 平滑运动（不再硬跳），每像素相位步长减半
+  //     （1/1600 列），滚动对背景的影响更轻；向上/向下滚方向相反，可逆。
+  //   - 起伏幅度 = 基准幅度 × prefs.bgWave%（v0.4.87 起默认 100%）；透明度 = prefs.bgOpacity%（v0.4.87 起默认 10%）。
+  // 缓动期间最多 60fps、静止即停；暂停于隐藏标签/窄屏/经典模式/透明度 0；
+  // prefers-reduced-motion 只画一帧静态。
+  (function initAmbientField() {
+    const cv = $("#bgField");
+    if (!cv || !cv.getContext) return;
+    const ctx = cv.getContext("2d", { alpha: true });
+    if (!ctx) return;
+    const reduceMQ = window.matchMedia ? window.matchMedia("(prefers-reduced-motion: reduce)") : null;
+    const clamp = (v, a, b) => (v < a ? a : v > b ? b : v);
+    const prefPct = (v, d) => { const n = parseInt(v, 10); return isFinite(n) ? clamp(n, 0, 100) : d; };
+    const bgWaveScale = () => prefPct(prefs.bgWave, 100) / 100;
+
+    // ---- 阵列几何（世界单位：x=列 lane，z=行 row 纵深，y=高度）----
+    const LANE0 = -6, LANES = 13, ROW0 = 4, ROWS = 30;
+    const LANE_W = 1.30;     // 列间距（俯视 x，同一行首尾相邻两块之间）：留 0.34 的缝
+    const SLAB_W = 0.96;     // 硬盘宽（沿 x，即列方向）
+    const UNIT_H = 0.62;     // 硬盘高
+    const ROW_D = 0.24;      // 行间距（俯视 z）：同一列内前后两块留 0.07 的缝；相邻列错开半格见 buildScene
+    const SLAB_D = 0.17;     // 硬盘厚（沿 z）
+    const FRONT_Z = 0.085;   // 正面参考面相对单元中心平面的前移
+    const BASE_H = 0.15;     // 静息高度（底边离地）
+    const WAVE_AMP = 1.0;    // 起伏幅值基准（× bgWave%）
+    const NOISE_F = 1 / 2.7; // 噪声主频：每约 2.7 列一个起伏（13 列阵列里能看到 4~5 个波峰）
+    const NOISE_Z = ROW_D / LANE_W;   // 纵深换算成列单位（保持起伏各向同性）
+    const NOISE_OCT2 = 2.15; // 第二层噪声的频率（细节）
+    const SCROLL_NOISE_PER_PX = 1 / 1600;  // v0.4.85(用户要求): 步长减半 —— 滚 1600px 噪声平移 1 列
+    const EASE_MS = 50;                    // v0.4.85(用户要求): 滚动推进的平滑时长 0.05s
+    const GLOW_LANE = -0.6, GLOW_ROW = 18; // 那层极淡暖光的固定落点（阵列中部）
+    const COLS = 3.4;        // 视口横向约 3.4 列（参考图的 3~4 列长条）
+    const YAW = -0.78, PITCH = 0.82;   // 斜视机位：长条朝右上 ~36°，列朝右下 ~36°，俯视 47°（侧棱/端面看得清）
+    const cp = Math.cos(PITCH), sp = Math.sin(PITCH), cy = Math.cos(YAW), sy = Math.sin(YAW);
+    const ANCHOR_Y = BASE_H + UNIT_H * 0.5, ANCHOR_Z = 18 * ROW_D;   // 画面中心对准的世界点
+
+    // 精灵参考面四角（左下→右下→右上→左上）像素坐标，由建模脚本的正交相机给出，别手改
+    const SPR = { w: 451, h: 547, c: [[76.79, 539.32], [437.39, 278.5], [437.39, 55.01], [76.79, 315.83]] };
+    const SPR_PPS = (SPR.c[1][0] - SPR.c[0][0]) / SLAB_W;   // 精灵自身分辨率：像素 / 世界单位
+    const imgLight = new Image(), imgDark = new Image();
+    let lightOk = false, darkOk = false, stillKey = "";
+    imgLight.onload = function () { lightOk = true; stillKey = ""; needsDraw = true; buildScaled(); };
+    imgDark.onload = function () { darkOk = true; stillKey = ""; needsDraw = true; buildScaled(); };
+    imgLight.src = "bg_drive_light.png";
+    imgDark.src = "bg_drive_dark.png";
+
+    let W = 0, H = 0, DPR = 1, S = 1, ox = 0, oy = 0;
+    let units = [], fadeGrad = null, fadeSide = null, glowGrad = null;
+    let sprLight = null, sprDark = null, sprW = 0, sprH = 0, i0x = 0, i0y = 0;
+    // v0.4.85(用户要求): 滚轮推进「目标相位」，渲染循环用 0.05s 缓动追上去；
+    // 滚轮停后最多再动 50ms 就定格（不再硬跳，也不长时间空转）。
+    let scrollAcc = 0, phase = 0, targetPhase = 0;
+    let easeFrom = 0, easeAt = 0, easing = false;
+    let lastFrame = 0, needsDraw = true;
+    // 测试缝：暴露阵列参数、贴图状态、波幅倍率与噪声相位，验收脚本不用读源码猜
+    cv._msxBg = {
+      ortho: true, lanes: LANES, lane0: LANE0, rows: ROWS, row0: ROW0, cols: COLS,
+      waveAmp: WAVE_AMP, noiseF: NOISE_F, baseH: BASE_H,
+      slab: [SLAB_W, UNIT_H], view: [YAW, PITCH],
+      waveScale: function () { return bgWaveScale(); },
+      waveT: function () { return phase; },
+      scroll: function () { return scrollAcc; },
+      phase: function () { return phase; },
+      targetPhase: function () { return targetPhase; },
+      easing: function () { return easing; },
+      easeMs: EASE_MS,
+      scrollPerPx: SCROLL_NOISE_PER_PX,
+      waveAt: function (i, j) { return waveOffset(i, j); },
+      sprite: function () { return [lightOk, darkOk, SPR.w, SPR.h]; },
+      drawn: 0, drawMs: 0,
+      refresh: function () { stillKey = ""; needsDraw = true; },
+    };
+
+    function buildScene() {
+      S = (W * cy) / COLS;      // 每世界单位的 CSS 像素：横向正好 COLS 列
+      ox = W / 2; oy = H / 2;
+      units = [];
+      for (let i = LANE0; i < LANE0 + LANES; i++) {
+        const zoff = (i & 1) ? ROW_D * 0.5 : 0;   // 俯视图：奇偶列沿 z 错开半格（参考图里的交错排布）
+        for (let j = ROW0; j < ROW0 + ROWS; j++) {
+          const x0 = i * LANE_W - SLAB_W * 0.5;
+          const zc = j * ROW_D + zoff + SLAB_D * 0.5;
+          const zf = zc + FRONT_Z;      // 正面参考面
+          // 正交投影：屏幕 x = ox + S*right·(p-A)，y = oy - S*up·(p-A)；抬高 h 只让 y 减 S*cp*h
+          const rx = cy * x0 + sy * (zf - ANCHOR_Z);
+          const uy = -sp * sy * x0 + cp * (0 - ANCHOR_Y) + sp * cy * (zf - ANCHOR_Z);
+          units.push({
+            i: i, j: j, h: 0,
+            bx: ox + S * rx,
+            by: oy - S * uy,
+            d: -sy * cp * x0 + cy * cp * zc,   // 深度（越大越远）
+          });
+        }
+      }
+      // 边缘淡出：不让阵列在视口边上被硬切
+      fadeGrad = ctx.createLinearGradient(0, 0, 0, H);
+      fadeGrad.addColorStop(0, "rgba(0,0,0,0.96)");
+      fadeGrad.addColorStop(0.07, "rgba(0,0,0,0.70)");
+      fadeGrad.addColorStop(0.20, "rgba(0,0,0,0)");
+      fadeGrad.addColorStop(0.88, "rgba(0,0,0,0)");
+      fadeGrad.addColorStop(1, "rgba(0,0,0,0.82)");
+      fadeSide = ctx.createLinearGradient(0, 0, W, 0);
+      fadeSide.addColorStop(0, "rgba(0,0,0,0.88)");
+      fadeSide.addColorStop(0.07, "rgba(0,0,0,0)");
+      fadeSide.addColorStop(0.94, "rgba(0,0,0,0)");
+      fadeSide.addColorStop(1, "rgba(0,0,0,0.88)");
+      glowGrad = null;
+      buildScaled();
+    }
+
+    // 把精灵预缩放到「每世界单位 S*DPR 设备像素」：逐帧只做 1:1 拷贝，不再逐帧重采样
+    function buildScaled() {
+      if (!W || !H) return;
+      const k = (S * DPR) / SPR_PPS;        // 设备像素 / 精灵像素
+      sprW = Math.max(1, Math.round(SPR.w * k));
+      sprH = Math.max(1, Math.round(SPR.h * k));
+      i0x = SPR.c[0][0] * k;
+      i0y = SPR.c[0][1] * k;
+      const make = (img) => {
+        const c = document.createElement("canvas");
+        c.width = sprW; c.height = sprH;
+        const g = c.getContext("2d");
+        g.imageSmoothingEnabled = true;
+        if ("imageSmoothingQuality" in g) g.imageSmoothingQuality = "high";
+        g.drawImage(img, 0, 0, sprW, sprH);
+        return c;
+      };
+      sprLight = lightOk ? make(imgLight) : null;
+      sprDark = darkOk ? make(imgDark) : null;
+    }
+
+    function measure() {
+      const nw = cv.clientWidth, nh = cv.clientHeight;
+      if (!nw || !nh) { W = 0; H = 0; return; }
+      const nd = Math.min(window.devicePixelRatio || 1, 1.5);
+      if (W === nw && H === nh && DPR === nd && cv.width) return;
+      W = nw; H = nh; DPR = nd;
+      cv.width = Math.max(1, Math.round(W * DPR));
+      cv.height = Math.max(1, Math.round(H * DPR));
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      buildScene();
+      stillKey = ""; needsDraw = true;
+    }
+
+    // 滚轮 → 推进目标相位（向下滚为正、向上滚为负，可逆）；渲染循环用 0.05s 缓动追上去，
+    // 滚轮停后最多再动 50ms 就定格。
+    function onWheel(e) {
+      if (!W || !H || e.ctrlKey) return;       // 触控板缩放不算滚动
+      if (reduceMQ && reduceMQ.matches) return;   // 减少动态效果：滚轮也不驱动
+      const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? (window.innerHeight || 800) : 1;
+      const d = (e.deltaY || 0) * unit + (e.deltaX || 0) * unit * 0.5;
+      if (!d) return;
+      scrollAcc += d;
+      targetPhase += d * SCROLL_NOISE_PER_PX;
+      easeFrom = phase;                       // 从当前画面接着动，连续滚动时不会跳
+      easeAt = performance.now();
+      easing = true;
+      needsDraw = true;
+    }
+    window.addEventListener("wheel", onWheel, { passive: true });
+
+    // ---- v0.4.84: 高度场直接用 2D 值噪声（两层 fBm）----
+    // 确定性哈希 → 同一 (列, 行) 每次打开高度一致；phase = 0 时噪声本身就起伏（初始就有起伏）。
+    function hash2(ix, iz, seed) {
+      let h = (Math.imul(ix, 374761393) + Math.imul(iz, 668265263) + Math.imul(seed, 1442695041)) | 0;
+      h = Math.imul(h ^ (h >>> 15), 2246822519);
+      h = Math.imul(h ^ (h >>> 13), 3266489917);
+      h ^= h >>> 16;
+      return (h >>> 0) / 4294967296;
+    }
+    function vnoise(x, z, seed) {
+      const ix = Math.floor(x), iz = Math.floor(z);
+      const fx = x - ix, fz = z - iz;
+      const ux = fx * fx * fx * (fx * (fx * 6 - 15) + 10);
+      const uz = fz * fz * fz * (fz * (fz * 6 - 15) + 10);
+      const a = hash2(ix, iz, seed), b = hash2(ix + 1, iz, seed);
+      const c = hash2(ix, iz + 1, seed), d = hash2(ix + 1, iz + 1, seed);
+      return a + (b - a) * ux + (c - a) * uz + (a - b - c + d) * ux * uz;
+    }
+    // 相对静息高度的起伏量（未乘 bgWave%）：噪声坐标随 phase 平移（x 主向 + z 斜向 0.55），
+    // 归一化到 [0,1] 后再 smoothstep 压平成「一块鼓一块平」的平台质感。
+    function waveOffset(i, j) {
+      const odd = (i & 1) ? 0.5 : 0;
+      const x = (i + phase) * NOISE_F;
+      const z = ((j + odd) * NOISE_Z + phase * 0.55) * NOISE_F;
+      const n1 = vnoise(x, z, 1);
+      const n2 = vnoise(x * NOISE_OCT2 + 13.7, z * NOISE_OCT2 + 7.3, 2);
+      let u = clamp((n1 * 0.68 + n2 * 0.32 - 0.22) / 0.56, 0, 1);
+      u = u * u * (3 - 2 * u);
+      return WAVE_AMP * u;
+    }
+
+    function draw() {
+      if (!W || !H) return;
+      if (prefPct(prefs.bgOpacity, 10) <= 0) return;   // 完全隐藏时不画
+      const light = document.documentElement.getAttribute("data-theme") === "light";
+      const spr = light ? sprLight : sprDark;
+      const t0 = performance.now();
+      ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      ctx.clearRect(0, 0, W, H);
+      // v0.4.84: 高度场是噪声，相位已经包含在 waveOffset 里（不再有波环中心）
+      const ws = bgWaveScale();
+      for (let n = 0; n < units.length; n++) {
+        const u = units[n];
+        u.h = ws > 0 ? waveOffset(u.i, u.j) * ws : 0;
+      }
+      // 画家算法：只按底面位置排深度（从远到近贴图），**不能把高度 h 算进排序键**：
+      // 旧键 d - h*sp（抬高就当更近）会让后排被抬高的板画在前排板之后，它的正面（深色盘片面）
+      // 就压在前排板的顶面上，即「图层错误」。实际重叠处永远被前排挡住（后排正面只有高过前排
+      // 顶面的部分才可见），所以「离相机更近 = 底面更近」恒成立，按 d 排就对了。
+      units.sort((p, q) => q.d - p.d);
+      let drawn = 0;
+      if (spr) {
+        ctx.setTransform(1, 0, 0, 1, 0, 0);      // 设备像素：整数 1:1 拷贝
+        const px = 0, py = 0, drop = S * DPR * cp;
+        const cw = cv.width, chh = cv.height;
+        for (let n = 0; n < units.length; n++) {
+          const u = units[n];
+          const X = u.bx * DPR + px - i0x;
+          const Y = u.by * DPR - u.h * drop + py - i0y;
+          if (X > cw || Y > chh || X + sprW < 0 || Y + sprH < 0) continue;
+          ctx.drawImage(spr, Math.round(X), Math.round(Y));
+          drawn++;
+        }
+        ctx.setTransform(DPR, 0, 0, DPR, 0, 0);
+      }
+      cv._msxBg.drawn = drawn;
+      // 边缘淡出（destination-out：只削透明度，不盖内容）
+      ctx.globalCompositeOperation = "destination-out";
+      ctx.fillStyle = fadeGrad;
+      ctx.fillRect(0, 0, W, H);
+      ctx.fillStyle = fadeSide;
+      ctx.fillRect(0, 0, W, H);
+      ctx.globalCompositeOperation = "source-over";
+      // 阵列中部一层极淡的暖光（固定落点，不随滚轮移动）
+      const gr = Math.max(300, Math.min(W, H) * 0.46);
+      if (!glowGrad || glowGrad.__r !== gr) {
+        const g = ctx.createRadialGradient(0, 0, 0, 0, 0, gr);
+        if (light) {
+          g.addColorStop(0, "rgba(255,252,240,0.22)");
+          g.addColorStop(1, "rgba(255,252,240,0)");
+        } else {
+          g.addColorStop(0, "rgba(244,238,214,0.07)");
+          g.addColorStop(1, "rgba(244,238,214,0)");
+        }
+        g.__r = gr; glowGrad = g;
+      }
+      // 固定落点投影到屏幕位置
+      const gwx = GLOW_LANE * LANE_W, gwz = GLOW_ROW * ROW_D;
+      const gsx = ox + S * (cy * gwx + sy * (gwz - ANCHOR_Z));
+      const gsy = oy - S * (-sp * sy * gwx + cp * (0 - ANCHOR_Y) + sp * cy * (gwz - ANCHOR_Z));
+      ctx.save();
+      ctx.translate(gsx, gsy);
+      ctx.fillStyle = glowGrad;
+      ctx.fillRect(-gr, -gr, gr * 2, gr * 2);
+      ctx.restore();
+      cv._msxBg.drawMs = performance.now() - t0;
+    }
+
+    function frame(ts) {
+      requestAnimationFrame(frame);
+      if (!W || !H || document.hidden) return;
+      if (!readerUI() || window.innerWidth <= 860) return;
+      if (prefPct(prefs.bgOpacity, 10) <= 0) return;
+      const reduced = !!(reduceMQ && reduceMQ.matches);
+      if (reduced) {
+        const theme = document.documentElement.getAttribute("data-theme");
+        const key = theme + "|" + W + "x" + H + "|" + (theme === "light" ? lightOk : darkOk) + "|" + bgWaveScale();
+        if (key !== stillKey) { stillKey = key; phase = 0; targetPhase = 0; easing = false; draw(); }   // 减少动态效果：始终定格在带起伏的同一帧
+        return;
+      }
+      if (ts - lastFrame < 16) return;          // 缓动期间 60fps（0.05s 需要几帧才看得出平滑）
+      if (!needsDraw && !easing) return;        // 没有新位移也不在缓动：定格，不空转
+      lastFrame = ts;
+      if (easing) {
+        const t = clamp((ts - easeAt) / EASE_MS, 0, 1);
+        const k = 1 - Math.pow(1 - t, 3);       // ease-out cubic：起步快、收尾稳
+        phase = easeFrom + (targetPhase - easeFrom) * k;
+        if (t >= 1) { phase = targetPhase; easing = false; }
+      }
+      needsDraw = easing;                       // 缓动未结束就继续画；结束的这一帧画完就停
+      draw();
+    }
+
+    if (window.ResizeObserver) new ResizeObserver(measure).observe(cv);
+    window.addEventListener("resize", measure);
+    if (window.MutationObserver) {
+      new MutationObserver(measure).observe(document.documentElement, { attributes: true, attributeFilter: ["data-ui", "data-theme"] });
+    }
+    measure();
+    requestAnimationFrame(frame);
+  })();
 
   /* ================= 启动 ================= */
   // 两道保险：关掉自动填充；把「本来就该是空的」输入框强制清空

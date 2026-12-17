@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-洞鉴虚明 · 基础版 (v0.4.55dsk)
+洞鉴虚明 · 基础版 (v0.5.0dsk)
 ==========================
 本地运行的洞鉴虚明：读取 B站 内容 → 黑白名单/AI 分拣 → 推荐流 + 数据源状态 + AI 聊天。
 
@@ -73,7 +73,7 @@ if _PORT_ENV:
         PORTS = (int(_PORT_ENV),)
     except Exception:
         pass
-APP_VER = "v0.4.55dsk"   # 与 web/index.html 页脚保持一致; 窗口壳(app_window.py)标题也用它
+APP_VER = "v0.5.0dsk"   # 与 web/index.html 页脚保持一致; 窗口壳(app_window.py)标题也用它
 # 本机回环请求必须绕过系统代理: 用户开着 Clash/V2Ray/公司代理时, 环境里的 http_proxy 会把
 # 127.0.0.1 的请求转给代理服务器, 轻则 502, 重则心跳连续失败 -> 悬浮球探活 2 轮不过自我了断,
 # 表现为「球莫名消失/点定位没反应」。这里建一个禁用代理的 opener 专供本地调用; 外网 API 仍走
@@ -867,8 +867,8 @@ def db():
            DISTINCT 免排序; 表长大以后这就是 O(n) → O(log n)。 */
         CREATE INDEX IF NOT EXISTS idx_feedback_action_key ON feedback(action, key);
         CREATE TABLE IF NOT EXISTS blacklist(kind TEXT, value TEXT, PRIMARY KEY(kind, value));
-        CREATE TABLE IF NOT EXISTS saved(key TEXT, kind TEXT, ts INTEGER, PRIMARY KEY(key, kind));
-        CREATE TABLE IF NOT EXISTS history(key TEXT, ts INTEGER, PRIMARY KEY(key));
+        CREATE TABLE IF NOT EXISTS saved(key TEXT, kind TEXT, ts INTEGER, json TEXT, PRIMARY KEY(key, kind));
+        CREATE TABLE IF NOT EXISTS history(key TEXT, ts INTEGER, json TEXT, PRIMARY KEY(key));
         /* 内置浏览器的浏览历史(与上面那张 history 无关, 那张是"看过哪些内容")。
            按 url 去重: 同一页反复打开只更新 ts 与 visits, 列表不会被同一个视频页刷屏。 */
         CREATE TABLE IF NOT EXISTS web_hist(url TEXT PRIMARY KEY, title TEXT, ts INTEGER,
@@ -931,6 +931,24 @@ def db():
             pass
         try:   # 老库补 cid 列(多会话); 旧消息归为默认会话
             conn.execute("ALTER TABLE chat ADD COLUMN cid INTEGER DEFAULT 0")
+        except Exception:
+            pass
+        try:   # v0.4.65: 历史 / 收藏存条目快照；内容池 7 天清理后不再变成“已下架”
+            conn.execute("ALTER TABLE history ADD COLUMN json TEXT")
+        except Exception:
+            pass
+        try:
+            conn.execute("ALTER TABLE saved ADD COLUMN json TEXT")
+        except Exception:
+            pass
+        try:
+            if conn.execute("SELECT v FROM settings WHERE k='hist_snap_v1'").fetchone() is None:
+                conn.execute("UPDATE history SET json=(SELECT items.json FROM items WHERE items.key=history.key) "
+                             "WHERE json IS NULL AND EXISTS(SELECT 1 FROM items WHERE items.key=history.key)")
+                conn.execute("UPDATE saved SET json=(SELECT items.json FROM items WHERE items.key=saved.key) "
+                             "WHERE json IS NULL AND EXISTS(SELECT 1 FROM items WHERE items.key=saved.key)")
+                conn.execute("INSERT OR REPLACE INTO settings(k,v) VALUES('hist_snap_v1','1')")
+                conn.commit()
         except Exception:
             pass
         try:   # 分区源重构后清理旧内容池(一次性迁移)
@@ -1082,7 +1100,7 @@ DEFAULTS = {
     "scorer_v": "0",          # 评分器版本(升级新维度时一次性标记)
     "disclaimer_version": "", # 用户已确认的免责声明版本
     "float_ball": "0",        # AI 悬浮窗(仅电脑版): 1=屏幕常驻悬浮球, 点击展开 AI 验证/回怼对话面板
-    "float_ball_accent": "",  # 悬浮球强调色(主界面切换强调色时推送; 空=默认粉)
+    "float_ball_accent": "",  # 悬浮球强调色(主界面切换强调色时推送; 空=默认信号黄)
     "float_ball_light": "0",  # 悬浮球浅色主题(跟随主界面深浅主题)
     "assist_think": "标准",   # 悬浮窗思考档位: 快/标准/深挖(输出额度+推理提示)
     "assist_persona": "不设",  # 悬浮窗身份档位: 不设/理工科/行业老手/数据党/路人(决定拿什么当武器)
@@ -5358,7 +5376,7 @@ def call_llm_plan(messages, effort="mid"):
 # 只允许模型改这些键 —— 其它一律丢弃, 免得它顺手改到抓取/数据类设置
 _CHAT_PLAN_ENUMS = {
     "theme": {"dark", "light"},
-    "layout": {"single", "dual", "big"},
+    "layout": {"single", "dual", "compact", "big"},
     "cover": {"s", "m", "l", "xl"},
     "font": {"small", "medium", "large"},
     "reason": {"hide", "show"},
@@ -5454,7 +5472,7 @@ def chat_plan(text, effort="mid", prefs=None, weights=None, live=None, history=N
         '{"setting": true, "say": "20 字内的中文回执", "actions": [{"k": "键", "v": 值}]}\n'
         "setting: 这句是不是在说界面/设置本身。不是设置请求(问内容、闲聊)就 setting=false、"
         "actions 留空、say 留空 —— 系统会把这句交给普通聊天。\n"
-        "可用键: theme=dark|light, layout=single|dual|big, cover=s|m|l|xl, "
+        "可用键: theme=dark|light, layout=single|dual|compact|big, cover=s|m|l|xl, "
         "font=small|medium|large, reason=hide|show, srcacc=0|1, "
         "mode=严格|标准|宽松|严肃, accent=#rrggbb, "
         "bili_weight/tb_weight/xhh_weight/live_weight=0..100 整数, "
@@ -8543,8 +8561,7 @@ def handle_reference(m):
         return {"reply": "我还没记住你看过的内容，先去左侧刷几条再来指它吧～", "trigger": None, "chips": None}
     key, title, author = it.get("key", ""), it.get("title", "(那条)"), it.get("author", "")
     if act == "saved":
-        db().execute("INSERT OR REPLACE INTO saved(key,kind,ts) VALUES(?,'later',?)",
-                     (key, int(time.time())))
+        save_saved_row(key, "later", it)
         db().commit()
         return {"reply": "已稍后看「%s」" % title[:26], "trigger": "saved", "chips": None}
     if act == "author":
@@ -8981,7 +8998,7 @@ def panel_theme():
 def panel_state():
     """面板轮询的实时状态: 主题/强调色/AI 是否可用 + 当前标签页网址标题。"""
     st = {"ok": True, "ai_on": bool(ai_on()), "theme": panel_theme(),
-          "accent": (str(sget("float_ball_accent") or "") or "#fb7299")[:9],
+          "accent": (str(sget("float_ball_accent") or "") or "#FFFA00")[:9],
           "shell": browser_bridge_ready(), "open": False, "w": 0,
           "url": "", "title": "", "tab_id": None}
     hook = panel_hook()
@@ -9020,7 +9037,7 @@ def panel_set(body):
 AGENT_MAX_ROUNDS = 6          # 一轮对话最多几次"模型 → 工具 → 模型"
 AGENT_MAX_CALLS = 20          # 单轮最多执行多少个工具, 防跑飞
 
-_AGENT_LAYOUT_CN = {"single": "单栏", "dual": "双栏", "big": "大图"}
+_AGENT_LAYOUT_CN = {"single": "单栏", "dual": "双栏", "compact": "紧凑", "big": "大图"}
 _AGENT_COVER_CN = {"s": "小", "m": "中", "l": "大", "xl": "特大"}
 _AGENT_FONT_CN = {"small": "小", "medium": "中", "large": "大"}
 _AGENT_THEME_CN = {"dark": "黑夜", "light": "白天"}
@@ -9137,7 +9154,7 @@ _AGENT_MOD_KEYS = {
 
 _AGENT_UI_LABELS = {
     "theme": {"dark": "界面 → 黑夜", "light": "界面 → 白天"},
-    "layout": {"single": "布局 → 单栏", "dual": "布局 → 双栏", "big": "布局 → 大图"},
+    "layout": {"single": "布局 → 单栏", "dual": "布局 → 双栏", "compact": "布局 → 紧凑", "big": "布局 → 大图"},
     "cover": {"s": "封面 → 小", "m": "封面 → 中", "l": "封面 → 大", "xl": "封面 → 特大"},
     "font": {"small": "字号 → 小", "medium": "字号 → 中", "large": "字号 → 大"},
     "reason": {"show": "推荐理由 → 显示", "hide": "推荐理由 → 隐藏"},
@@ -9309,7 +9326,7 @@ _AGENT_TOOLS = [
     _T("get_state", "读取软件实时状态: 所有设置、厌恶/偏好备注全文、黑名单、分区、今日统计、筛选漏斗。改动前后想核对时调用。", {}),
     _T("set_interface", "修改主界面外观(即时生效): 主题、布局、封面大小、字号、推荐理由、来源标识、强调色。", {
         "theme": _P("界面主题", ("dark", "light")),
-        "layout": _P("信息流布局: single=单栏, dual=双栏, big=大图", ("single", "dual", "big")),
+        "layout": _P("信息流布局: single=单栏, dual=双栏, compact=紧凑纯标题, big=大图", ("single", "dual", "compact", "big")),
         "cover": _P("封面大小", ("s", "m", "l", "xl")),
         "font": _P("字号", ("small", "medium", "large")),
         "reason": _P("推荐理由显示/隐藏", ("show", "hide")),
@@ -9968,8 +9985,7 @@ def _agent_tool(name, args, ctx):
                         "msg": ("已标记喜欢《%s》, 之后会多推同类。" if action == "like"
                                 else "已标记不喜欢《%s》, 之后同类内容少推。") % title[:30]}
             if action == "save":
-                db().execute("INSERT OR REPLACE INTO saved(key,kind,ts) VALUES(?,'later',?)",
-                             (key, int(time.time())))
+                save_saved_row(key, "later", it)
                 db().commit()
                 return {"ok": True, "label": "稍后看「%s」" % title[:20],
                         "msg": "已把《%s》加入稍后看。" % title[:30]}
@@ -15081,11 +15097,224 @@ def page_lease_leaving(token):
     return True
 
 
+# ---------------------------------------------------------------- 今日简报
+# 信息流顶部那张「今天值得看的 5 条 + 为什么」。AI 可用时让模型从候选里挑并写一句理由;
+# 没配 AI / 模型失败时用启发式(兴趣分 → 播放量)兜底, 保证这张卡永远有内容可显示。
+# 结果按天缓存在 settings.briefing_cache(只存 key + why), 同一天刷新页面不再重复烧 token。
+_BRIEFING_FIELDS = ("key", "platform", "title", "author", "desc", "cover", "covers", "views",
+                    "views_known", "likes", "danmaku", "reply", "duration", "duration_known",
+                    "pubdate", "url", "tname", "area", "tag", "xlid", "ltag", "reason", "interest")
+
+
+def _briefing_day():
+    return time.strftime("%Y-%m-%d")
+
+
+def _briefing_views(v):
+    try:
+        n = int(v or 0)
+    except Exception:
+        n = 0
+    if n >= 100000000:
+        return "%.1f亿" % (n / 100000000.0)
+    if n >= 10000:
+        return "%.1f万" % (n / 10000.0)
+    return str(n)
+
+
+def _briefing_candidates(limit=24):
+    """候选: 当前池优先, 池子小/空时从 items 表补; 按兴趣分→播放量排序并做作者/平台去重。"""
+    with _uni_lock:
+        raw = [dict(it) for it in _universe["items"] if isinstance(it, dict)]
+    if len(raw) < limit:
+        have = {it.get("key") for it in raw}
+        try:
+            rows = db().execute("SELECT json FROM items ORDER BY rowid DESC LIMIT 600").fetchall()
+        except Exception:
+            rows = []
+        for (j,) in rows:
+            try:
+                it = json.loads(j)
+            except Exception:
+                continue
+            k = it.get("key")
+            if k and k not in have:
+                raw.append(it)
+                have.add(k)
+            if len(raw) >= 600:
+                break
+    try:
+        raw = apply_filters(raw, "")
+    except Exception:
+        pass
+    items = [it for it in raw if it.get("title") and (it.get("platform") or "B站") != LIVE_PLATFORM]
+
+    def _rank(it):
+        try:
+            interest = float(it.get("interest") or 0)
+        except Exception:
+            interest = 0.0
+        try:
+            views = float(it.get("views") or 0)
+        except Exception:
+            views = 0.0
+        return (interest, views)
+
+    items.sort(key=_rank, reverse=True)
+    picked, by_author, by_plat = [], {}, {}
+    for it in items:
+        a = (it.get("author") or "").strip()
+        p = it.get("platform") or "B站"
+        if a and by_author.get(a, 0) >= 1:
+            continue
+        if by_plat.get(p, 0) >= 3:
+            continue
+        picked.append(it)
+        if a:
+            by_author[a] = by_author.get(a, 0) + 1
+        by_plat[p] = by_plat.get(p, 0) + 1
+        if len(picked) >= limit:
+            break
+    if len(picked) < min(limit, 5):
+        chosen = {it.get("key") for it in picked}
+        for it in items:
+            if it.get("key") in chosen:
+                continue
+            picked.append(it)
+            chosen.add(it.get("key"))
+            if len(picked) >= min(limit, len(items)):
+                break
+    return picked
+
+
+def _briefing_fallback_why(it):
+    r = (it.get("reason") or "").strip()
+    if r:
+        return r[:60]
+    try:
+        interest = int(it.get("interest") or 0)
+    except Exception:
+        interest = 0
+    if interest >= 8:
+        return "和你的口味很合(匹配度 %d/10)" % interest
+    try:
+        views = int(it.get("views") or 0)
+    except Exception:
+        views = 0
+    if views >= 100000:
+        return "播放 %s, 今天热度靠前" % _briefing_views(views)
+    return "来自%s的新内容" % (it.get("platform") or "B站")
+
+
+def _briefing_pick_ai(cands):
+    lines = []
+    for i, it in enumerate(cands):
+        desc = re.sub(r"\s+", " ", (it.get("desc") or "")).strip()[:90]
+        lines.append("[%d] %s | %s | %s | 播放 %s | %s" % (
+            i, (it.get("title") or "")[:80], it.get("platform") or "B站",
+            (it.get("author") or "")[:20], _briefing_views(it.get("views")), desc))
+    system = ("你是一位挑剔的阅读编辑。从候选内容里挑出今天最值得读的 5 条, "
+              "每条写一句 30 字以内的推荐理由, 说清「为什么值得看」, 不要复述标题、不要空话。"
+              "只能从候选里选, 只输出 JSON。")
+    user = ("候选内容(方括号里是编号):\n" + "\n".join(lines) +
+            '\n\n输出 JSON: {"picks":[{"i": 编号, "why": "一句理由"}]}')
+    res = _assist_llm_json(system, user, 1600, 0.4)
+    picks = res.get("picks") if isinstance(res, dict) else None
+    out, seen = [], set()
+    for p in picks or []:
+        if not isinstance(p, dict):
+            continue
+        try:
+            idx = int(p.get("i"))
+        except Exception:
+            continue
+        why = re.sub(r"\s+", " ", str(p.get("why") or "")).strip()[:80]
+        if idx < 0 or idx >= len(cands) or idx in seen:
+            continue
+        seen.add(idx)
+        out.append((cands[idx], why or _briefing_fallback_why(cands[idx])))
+        if len(out) >= 5:
+            break
+    return out
+
+
+def _briefing_rehydrate(keys):
+    out = {}
+    with _uni_lock:
+        pool = {it.get("key"): it for it in _universe["items"] if isinstance(it, dict)}
+    for k in keys:
+        if k and k in pool:
+            out[k] = pool[k]
+    miss = [k for k in keys if k and k not in out]
+    if miss:
+        try:
+            got = items_by_keys(miss)
+        except Exception:
+            got = {}
+        for k, it in got.items():
+            out[k] = it
+    return out
+
+
+def briefing_get(refresh=False):
+    """今日简报。缓存按天(settings.briefing_cache), refresh=1 强制重选。"""
+    day = _briefing_day()
+    cache = None
+    try:
+        cache = json.loads(sget("briefing_cache") or "null")
+    except Exception:
+        cache = None
+    if (not refresh and isinstance(cache, dict) and cache.get("day") == day
+            and isinstance(cache.get("picks"), list) and cache["picks"]):
+        keys = [p.get("key") for p in cache["picks"] if isinstance(p, dict)]
+        got = _briefing_rehydrate(keys)
+        out = []
+        for p in cache["picks"]:
+            if not isinstance(p, dict):
+                continue
+            it = got.get(p.get("key"))
+            if not it:
+                continue
+            d = {k: it.get(k) for k in _BRIEFING_FIELDS}
+            d["why"] = p.get("why") or _briefing_fallback_why(it)
+            out.append(d)
+        if len(out) >= 3:
+            return {"ok": True, "date": day, "ai": bool(cache.get("ai")), "items": out,
+                    "cached": True}
+    cands = _briefing_candidates()
+    if not cands:
+        return {"ok": False, "date": day, "ai": False, "items": [],
+                "error": "内容池还在准备, 稍后再试"}
+    picks, used_ai = [], False
+    if ai_on():
+        try:
+            picks = _briefing_pick_ai(cands)
+            used_ai = bool(picks)
+        except Exception:
+            picks = []
+    if not picks:
+        picks = [(it, _briefing_fallback_why(it)) for it in cands[:5]]
+    out = []
+    for it, why in picks:
+        d = {k: it.get(k) for k in _BRIEFING_FIELDS}
+        d["why"] = why
+        out.append(d)
+    try:
+        sset("briefing_cache", json.dumps({
+            "day": day, "ai": used_ai, "ts": int(time.time()),
+            "picks": [{"key": d.get("key"), "why": d.get("why")} for d in out],
+        }, ensure_ascii=False))
+    except Exception:
+        pass
+    return {"ok": True, "date": day, "ai": used_ai, "items": out, "cached": False}
+
+
 def ui_version():
     """前端文件指纹(内容hash): 前端据此检测服务端已更新并自动刷新页面。"""
     import hashlib
     h = hashlib.md5()
-    for name in ("index.html", "app.js", "style.css"):
+    for name in ("index.html", "app.js", "style.css", "reader.css", "endfield.css",
+                 "bg_drive_light.png", "bg_drive_dark.png"):
         try:
             with open(web_path(name), "rb") as f:
                 h.update(f.read())
@@ -15152,6 +15381,64 @@ def items_by_keys(keys):
     return out
 
 
+def _item_snapshot_json(item):
+    if not isinstance(item, dict) or not item:
+        return None
+    try:
+        return json.dumps(item, ensure_ascii=False)
+    except Exception:
+        return None
+
+
+def _item_snapshot_by_key(key):
+    return _item_snapshot_json(item_by_key(key)) if key else None
+
+
+def save_saved_row(key, kind, item=None, ts=None):
+    """v0.4.65: 收藏 / 稍后读写库时顺手存一份条目 JSON。
+    内容池会按 7 天清理、清空信息池也会删 items；只存 key 的话旧条目全会被误标成「已下架」。
+    item 传进来就用它；没传时查当前 items。都没有就保留旧快照（COALESCE），不会把快照抹掉。"""
+    if not key:
+        return
+    snap = _item_snapshot_json(item) if item else _item_snapshot_by_key(key)
+    db().execute(
+        "INSERT INTO saved(key,kind,ts,json) VALUES(?,?,?,?) "
+        "ON CONFLICT(key,kind) DO UPDATE SET ts=excluded.ts, "
+        "json=COALESCE(excluded.json, saved.json)",
+        (key, kind, int(ts if ts is not None else time.time()), snap))
+
+
+def save_history_row(key, item=None, ts=None):
+    """v0.4.65: 点击历史写库时顺手存条目快照；读历史时优先当前条目，缺了就用快照。"""
+    if not key:
+        return
+    snap = _item_snapshot_json(item) if item else _item_snapshot_by_key(key)
+    db().execute(
+        "INSERT INTO history(key,ts,json) VALUES(?,?,?) "
+        "ON CONFLICT(key) DO UPDATE SET ts=excluded.ts, "
+        "json=COALESCE(excluded.json, history.json)",
+        (key, int(ts if ts is not None else time.time()), snap))
+
+
+def saved_rows_to_items(rows, live):
+    """把 (key, ts, json) 行还原成条目：当前 items 表 > 本地快照 > 旧记录占位。"""
+    out = []
+    for k, t, snap in rows:
+        it = live.get(k)
+        if not isinstance(it, dict) and snap:
+            try:
+                it = json.loads(snap)
+            except Exception:
+                it = None
+        if not isinstance(it, dict):
+            it = {"key": k, "url": k if str(k).startswith("http") else "",
+                  "title": "(旧记录：标题未保存)", "platform": "-"}
+        it = dict(it)
+        it["ts"] = t
+        out.append(it)
+    return out
+
+
 # ---------------------------------------------------------------- AI 悬浮窗(仅电脑版)
 
 _BALL_LOCK = threading.Lock()
@@ -15159,7 +15446,7 @@ _BALL_PROC = None   # 悬浮球子进程(独立进程承载 tkinter, 避免在�
 _BALL_JOB = None    # Windows Job 句柄(kill-on-close): 服务进程无论怎么死, 球都会被系统连带回收
 
 _BALL_TRANSPARENT = "#010101"   # 悬浮球画布透明键色(近黑, 避开真实配色)
-_BALL_ACCENT = "#fb7299"        # 默认强调色(主界面切换强调色时会推送覆盖)
+_BALL_ACCENT = "#FFFA00"        # 默认强调色(主界面切换强调色时会推送覆盖)
 
 # 悬浮球窗口边长(逻辑px)。球体装甲本身只占 0.54*BALL, 剩下的边距是留给**外发光**和
 # **全息环阵**的 —— 这两样都得画在球体外圈, 窗口给不够就只能贴着边裁掉, 看着像被切了一刀。
@@ -15460,6 +15747,21 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_file("qrcode.js", "application/javascript")
         if path == "/style.css":
             return self.send_file("style.css", "text/css")
+        # 阅读优先布局的增量样式(只在 html[data-ui="reader"] 下生效, 经典三栏不受影响)
+        if path == "/reader.css":
+            return self.send_file("reader.css", "text/css")
+        # v0.4.60 终末地风格重置（追加在 style.css / reader.css 之后, 只改视觉层）
+        if path == "/endfield.css":
+            return self.send_file("endfield.css", "text/css")
+        # 自托管 Saira（SIL OFL）：拉丁字/数字的宽体几何字；中文回落系统黑体
+        # v0.4.70 背景精灵：横向水晶硬盘（Blender 正交渲染，透明底；深浅主题各一张）
+        if path in ("/bg_drive_light.png", "/bg_drive_dark.png"):
+            return self.send_file(path[1:], "image/png")
+        if path in ("/fonts/Saira.ttf", "/fonts/Saira-OFL.txt"):
+            return self.send_file(path[1:], "font/ttf" if path.endswith(".ttf") else "text/plain")
+        # 阅读起始页(内置浏览器新标签页): 今日简报 + 常看来源 + 最近收藏
+        if path in ("/start", "/start.html"):
+            return self.send_file("start.html", "text/html")
         # 内置浏览器右侧 AI 面板(独立小页面, 与主界面同源: 直接走 /api/chat 的 SSE)
         if path in ("/panel", "/panel.html"):
             return self.send_file("panel.html", "text/html")
@@ -15547,6 +15849,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/ui_version":
             # 悬浮球心跳打这里(兼作「定位悬浮球」通道); 前端也用它检测更新
             return self.send_json({"version": ui_version()})
+        if path == "/api/briefing":
+            # 今日简报(信息流顶部那张卡): 每天一组「值得看的 5 条 + 为什么」, 按天缓存
+            return self.send_json(briefing_get(refresh=qs.get("refresh", ["0"])[0] == "1"))
         if path == "/api/ball_recall":
             # 悬浮球心跳打这里(兼取「定位悬浮球」信号): 球从响应体读 n 与自己记的比对。
             # 前端也打这里等 ack, 判断球到底响应了没有。
@@ -15628,18 +15933,14 @@ class Handler(BaseHTTPRequestHandler):
             return self.send_json({"authors": [r[1] for r in rows if r[0] == "author"],
                                    "keywords": [r[1] for r in rows if r[0] == "keyword"]})
         if path == "/api/history":
-            rows = db().execute("SELECT key,ts FROM history ORDER BY ts DESC LIMIT 200").fetchall()
-            hmap = items_by_keys([k for k, _t in rows])   # v0.3.1.31: 批量, 原本 200 次往返
-            items = [dict(hmap.get(k) or {"key": k, "title": "(已下架)", "platform": "-"},
-                          **{"ts": t}) for k, t in rows]
-            return self.send_json({"items": items})
+            rows = db().execute("SELECT key,ts,json FROM history ORDER BY ts DESC LIMIT 200").fetchall()
+            hmap = items_by_keys([k for k, _t, _j in rows])   # v0.3.1.31: 批量, 原本 200 次往返
+            return self.send_json({"items": saved_rows_to_items(rows, hmap)})
         if path == "/api/saved":
             kind = qs.get("kind", ["later"])[0]
-            rows = db().execute("SELECT key,ts FROM saved WHERE kind=? ORDER BY ts DESC LIMIT 200", (kind,)).fetchall()
-            smap = items_by_keys([k for k, _t in rows])   # v0.3.1.31: 批量, 原本 200 次往返
-            items = [dict(smap.get(k) or {"key": k, "title": "(已下架)", "platform": "-"},
-                          **{"ts": t}) for k, t in rows]
-            return self.send_json({"items": items})
+            rows = db().execute("SELECT key,ts,json FROM saved WHERE kind=? ORDER BY ts DESC LIMIT 200", (kind,)).fetchall()
+            smap = items_by_keys([k for k, _t, _j in rows])   # v0.3.1.31: 批量, 原本 200 次往返
+            return self.send_json({"items": saved_rows_to_items(rows, smap)})
         if path == "/api/conv":
             convs, cur = conv_list()
             return self.send_json({"convs": convs, "cur": cur, "ctx": chat_ctx_get(cur)})
@@ -16006,7 +16307,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "enabled": sget("float_ball") == "1",
                                    "running": float_ball_running(),
                                    "spawn_error": float_ball_last_error(),
-                                   "accent": sget("float_ball_accent") or "#fb7299",
+                                   "accent": sget("float_ball_accent") or "#FFFA00",
                                    "light": sget("float_ball_light") == "1",
                                    "prefs": _floatball_prefs()})
         if path == "/api/rebut/saved":
@@ -16361,16 +16662,24 @@ class Handler(BaseHTTPRequestHandler):
             if remove:
                 db().execute("DELETE FROM saved WHERE key=? AND kind=?", (key, kind))
             else:
-                db().execute("INSERT OR REPLACE INTO saved(key,kind,ts) VALUES(?,?,?)",
-                             (key, kind, int(time.time())))
+                save_saved_row(key, kind)
             db().commit()
             return self.send_json({"ok": True})
 
         if path == "/api/click":
-            db().execute("INSERT OR REPLACE INTO history(key,ts) VALUES(?,?)",
-                         (body.get("key", ""), int(time.time())))
+            key = body.get("key", "")
+            it = item_by_key(key)
+            if not isinstance(it, dict):
+                # 从历史里再点一条早已离开内容池的内容：沿用之前存的快照，别把快照覆盖成 NULL
+                row = db().execute("SELECT json FROM history WHERE key=?", (key,)).fetchone()
+                if row and row[0]:
+                    try:
+                        it = json.loads(row[0])
+                    except Exception:
+                        it = None
+            save_history_row(key, it if isinstance(it, dict) else None)
             db().commit()
-            set_last_feed(item_by_key(body.get("key", "")))   # 点开即“刚才那条”
+            set_last_feed(it if isinstance(it, dict) else None)   # 点开即“刚才那条”
             return self.send_json({"ok": True})
 
         if path == "/api/disclaimer/ack":
@@ -16556,7 +16865,7 @@ class Handler(BaseHTTPRequestHandler):
                                    "python": env["python"],
                                    "running": float_ball_running(),
                                    "spawn_error": float_ball_last_error(),
-                                   "accent": sget("float_ball_accent") or "#fb7299",
+                                   "accent": sget("float_ball_accent") or "#FFFA00",
                                    "light": sget("float_ball_light") == "1",
                                    "prefs": _floatball_prefs()})
 

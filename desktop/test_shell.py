@@ -172,10 +172,13 @@ check("后退/前进/刷新走激活标签", api2.nav_back() == "ok" and api2.na
 got = []
 api2.bind_navbar(lambda u, b, f: got.append((u, b, f)))
 api2._on_nav(9, "https://other-tab.example", True, True)   # 后台标签 → 忽略
-check("_on_nav 忽略非激活标签", got == [("", False, False)])
+check("_on_nav 忽略非激活标签", got == [("http://127.0.0.1:8000", False, False)])
 api2._on_nav(0, "http://127.0.0.1:8000/x", True, False)
-check("_on_nav 转发激活标签状态", got[-1] == ("", True, False))
-check("信息流(本地服务)地址栏留空不显示网址", got[-1][0] == "")
+check("_on_nav 转发激活标签状态", got[-1] == ("http://127.0.0.1:8000", True, False))
+check("信息流(本地服务)地址栏显示本机服务地址", got[-1][0] == "http://127.0.0.1:8000")
+_home_page = api2.active_page()
+check("信息流 active_page 给出本机服务地址且仍标记 pinned",
+      _home_page["pinned"] is True and _home_page["url"] == "http://127.0.0.1:8000")
 check("切标签强制补推导航状态(push_nav)", api2.open_in_app("https://tieba.baidu.com/p/2") == "ok"
       and ("push_nav", api2._active) in calls)
 api2._on_nav(api2._active, "https://tieba.baidu.com/p/2", True, False)
@@ -487,7 +490,7 @@ check("分栏预览线: 位移按 zoom 换算(本地宽度 → 可视像素要�
       and "(target - w0) * sign * z" in _split, "splitGhost zoom")
 check("分栏拖动: 鼠标位移按 zoom 换算(可视像素 → 本地宽度要除 z)",
       "const z = uiZoom();" in _split and "/ z)" in _split, "splitter zoom delta")
-check("设置页: 字体大小三档(默认小)", 'id="fontRow"' in html and html.count("data-font=") == 3
+check("设置页: 字体大小三档(默认中)", 'id="fontRow"' in html and html.count("data-font=") == 3
       and 'data-font="small"' in html)
 check("设置页: 背景预设/自定义/深度滑条在强调色设置下方",
       0 < html.find("customAccentRow") < html.find("bgRow")

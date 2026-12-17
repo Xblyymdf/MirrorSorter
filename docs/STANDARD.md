@@ -17,7 +17,7 @@ exe 怎么构建、更新怎么发布、什么该进 git。改代码前先看第
 | 后端 | `desktop/app.py` | 纯 Python 标准库：抓取、筛选、AI、SQLite、HTTP 服务 |
 | 桌面壳 | `desktop/app_window.py` | pywebview + WebView2，无边框主窗口、标签页、悬浮窗 |
 | 壳部件 | `desktop/shell_*.py` | 标签栏、控件池、页面注入、悬浮窗、右侧 AI 面板（`shell_ai.py`） |
-| 前端 | `desktop/web/` | `index.html` + `app.js` + `style.css`，由本地服务直接提供 |
+| 前端 | `desktop/web/` | `index.html` + `app.js` + `style.css` / `reader.css` / `endfield.css`（后加载的终末地视觉层）；字体在 `web/fonts/`；`start.html`（新标签页）与 `panel.*`（右侧 AI 面板）也在这里；由本地服务直接提供 |
 | AI 面板页 | `desktop/web/panel.*` | 内置浏览器右侧面板自己的小页面（`/panel`），不复用主界面样式 |
 | 注入脚本 | `desktop/extensions/` | B站自有 UI、评论筛选、超分、净化、SponsorBlock 等 userscript |
 | 模型 | `desktop/model/` | 本地 fastText 权重（约 59MB，已入库） |
@@ -517,6 +517,8 @@ set ELECTRON_RUN_AS_NODE=1
    不抢用户屏幕、不截屏、不弹可见窗口。
 
 ### UI 改动
+
+- 终末地风格（v0.4.60 起）的变体卡与约束见 [ENDFIELD_UI.md](ENDFIELD_UI.md)。新视觉只加在 `web/endfield.css`，不要改 `style.css` 的既有规则（经典三栏还用它们）。
 
 - 版式/CSS 用无头 Chrome 渲染截图检查，不靠脑补。
 - WebView2 壳的行为优先用无头/静态证据；必须开窗的测试才开，且要能自动退出。

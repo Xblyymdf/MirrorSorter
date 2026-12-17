@@ -10,6 +10,13 @@
   var S = { cid: null, aiOn: true, busy: false, ctrl: null, lastState: null };
 
   /* ------------------------------------------------------------ 基础请求 */
+  function accentOn(hex) {
+    var n = parseInt(hex.slice(1), 16), r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+    var f = function (v) { v /= 255; return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4); };
+    var lum = 0.2126 * f(r) + 0.7152 * f(g) + 0.0722 * f(b);
+    return (lum + 0.05) / (0.0095 + 0.05) >= (0.90 + 0.05) / (lum + 0.05) ? "#161616" : "#f4f4f2";
+  }
+
   function jget(url) {
     return fetch(url, { cache: "no-store" }).then(function (r) { return r.json(); });
   }
@@ -152,11 +159,10 @@
     S.lastState = st;
     document.documentElement.setAttribute("data-theme", st.theme === "light" ? "light" : "dark");
     if (st.accent && /^#[0-9a-fA-F]{6}$/.test(st.accent)) {
-      // 强调色跟随主界面(默认 B站粉 #fb7299); 半透明底也跟着算, 否则粉配蓝底很难看
+      // 终末地：强调色跟随主界面（默认信号黄）；只做填充，字色按亮度选墨/纸
       document.documentElement.style.setProperty("--accent", st.accent);
-      var n = parseInt(st.accent.slice(1), 16);
-      document.documentElement.style.setProperty("--accent-soft",
-        "rgba(" + ((n >> 16) & 255) + "," + ((n >> 8) & 255) + "," + (n & 255) + ",.14)");
+      document.documentElement.style.setProperty("--signal", st.accent);
+      document.documentElement.style.setProperty("--signal-on", accentOn(st.accent));
     }
     var dot = $("#aiDot");
     dot.className = "dot " + (st.ai_on ? "on" : "off");

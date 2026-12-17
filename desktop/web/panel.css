@@ -1,195 +1,124 @@
-/* 内置浏览器右侧 AI 面板 —— 独立小页面, 不引 style.css(那套是主界面的, 依赖太多)。
-   配色跟壳的导航栏一套: 深色底 #0f1115 / 面板 #171a21 / 描边 #2b3040。 */
-* { box-sizing: border-box; }
-:root {
-  --bg: #0f1115;
-  --panel: #14171d;
-  --panel2: #1a1e26;
-  --line: #262b36;
-  --fg: #e3e7ef;
-  --fg2: #9aa3b2;
-  --fg3: #6b7383;
-  --accent: #fb7299;
-  --accent-soft: rgba(251, 114, 153, .14);
-  --danger: #ff6b6b;
-  --ok: #4ec9a5;
-  --radius: 10px;
-}
-html[data-theme="light"] {
-  --bg: #f7f8fa;
-  --panel: #ffffff;
-  --panel2: #f1f3f7;
-  --line: #dfe3ea;
-  --fg: #1b1f27;
-  --fg2: #5a6270;
-  --fg3: #8b93a1;
-  --accent-soft: rgba(76, 141, 255, .12);
-}
-html, body { height: 100%; margin: 0; }
-body {
-  background: var(--bg);
-  color: var(--fg);
-  font: 13px/1.55 "Microsoft YaHei UI", "Microsoft YaHei", system-ui, -apple-system, "Segoe UI", sans-serif;
-  overflow: hidden;
-  -webkit-font-smoothing: antialiased;
-}
-#app { display: flex; flex-direction: column; height: 100%; }
-
-/* ---------------- 头部 ---------------- */
-#head {
-  flex: none; height: 38px; display: flex; align-items: center;
-  justify-content: space-between; padding: 0 6px 0 12px;
-  border-bottom: 1px solid var(--line); background: var(--panel);
-}
-.hTitle { display: flex; align-items: center; gap: 7px; min-width: 0; }
-.hTitle .tt { font-size: 12.5px; font-weight: 600; letter-spacing: .2px; }
-.dot {
-  width: 7px; height: 7px; border-radius: 50%; background: var(--fg3);
-  box-shadow: 0 0 0 3px transparent; transition: background .2s, box-shadow .2s;
-}
-.dot.on { background: var(--ok); box-shadow: 0 0 0 3px rgba(78, 201, 165, .16); }
-.dot.off { background: var(--danger); box-shadow: 0 0 0 3px rgba(255, 107, 107, .14); }
-.hBtns { display: flex; gap: 2px; }
-.iconBtn {
-  width: 28px; height: 28px; border: 0; border-radius: 7px; background: transparent;
-  color: var(--fg2); cursor: pointer; display: grid; place-items: center; padding: 0;
-}
-.iconBtn:hover { background: var(--panel2); color: var(--fg); }
-/* [hidden] 必须赢过 .iconBtn 的 display:grid, 否则停止键会一直占位成一个空方块 */
+/* 内置浏览器右侧 AI 面板 · v0.4.60 终末地皮肤
+   独立小页面，复用 /endfield.css 的纸 / 墨 / 信号色 / 字体 / 按钮底座（html[data-ui="panel"]）。
+   主界面推来的 --accent 会折算成 --signal / --signal-on（见 panel.js）；这里只在 #app 内写版式。 */
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--panel);color:var(--fg);font-family:var(--font-ui);font-size:12.5px;line-height:1.55;overflow:hidden;-webkit-font-smoothing:antialiased}
 [hidden] { display: none !important; }
-.iconBtn svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 2; stroke-linecap: round; }
-.iconBtn.danger:hover { color: var(--danger); }
 
-/* ---------------- 当前网页 ---------------- */
-#pageBar {
-  flex: none; display: flex; align-items: center; gap: 6px;
-  padding: 5px 12px; font-size: 11.5px; color: var(--fg3);
-  background: var(--panel2); border-bottom: 1px solid var(--line);
-  white-space: nowrap; overflow: hidden;
-}
-#pageBar .pg { width: 12px; height: 12px; flex: none; fill: none; stroke: currentColor; stroke-width: 1.6; }
-#pageTitle { overflow: hidden; text-overflow: ellipsis; }
+#app{display:flex;flex-direction:column;height:100%;position:relative;padding-top:3px;background:var(--panel)}
+#app::before{content:"";position:absolute;left:0;right:0;top:0;height:3px;z-index:30;pointer-events:none;
+  background:linear-gradient(90deg,var(--tri-a) 0 33.333%,var(--signal) 33.333% 66.666%,var(--tri-c) 66.666%)}
 
-/* ---------------- 消息 ---------------- */
-#msgs {
-  flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden;
-  padding: 12px 12px 4px; display: flex; flex-direction: column; gap: 10px;
-  scrollbar-width: thin;
-}
-#msgs::-webkit-scrollbar { width: 8px; }
-#msgs::-webkit-scrollbar-thumb { background: var(--line); border-radius: 8px; }
-#msgs::-webkit-scrollbar-track { background: transparent; }
-.msg { display: flex; }
-.msg.me { justify-content: flex-end; }
-.bubble {
-  max-width: 92%; padding: 9px 11px; border-radius: var(--radius);
-  background: var(--panel); border: 1px solid var(--line);
-  word-break: break-word; overflow-wrap: anywhere;
-}
-.msg.me .bubble {
-  background: var(--accent-soft); border-color: transparent; color: var(--fg);
-}
-/* 未配置 AI 的引导气泡: 虚线描边, 不抢眼但看得出是"提示"而不是回答 */
-.bubble.notice {
-  border-style: dashed; color: var(--fg2); font-size: 12.5px; line-height: 1.6;
-}
-.bubble.notice b { color: var(--fg); }
-.bubble p { margin: 0 0 7px; }
-.bubble p:last-child { margin-bottom: 0; }
-.bubble ul, .bubble ol { margin: 4px 0 8px; padding-left: 20px; }
-.bubble li { margin: 2px 0; }
-.bubble h1, .bubble h2, .bubble h3 { margin: 10px 0 6px; font-size: 13.5px; }
-.bubble h1:first-child, .bubble h2:first-child, .bubble h3:first-child { margin-top: 0; }
-.bubble code {
-  background: var(--panel2); border: 1px solid var(--line); border-radius: 4px;
-  padding: 0 4px; font: 12px/1.4 Consolas, "Courier New", monospace;
-}
-.bubble pre {
-  background: var(--panel2); border: 1px solid var(--line); border-radius: 8px;
-  padding: 8px 10px; overflow-x: auto; margin: 6px 0;
-}
-.bubble pre code { background: none; border: 0; padding: 0; }
-.bubble a { color: var(--accent); text-decoration: none; }
-.bubble a:hover { text-decoration: underline; }
-.bubble strong { color: var(--fg); }
-.bubble blockquote {
-  margin: 6px 0; padding: 2px 0 2px 9px; border-left: 2px solid var(--line); color: var(--fg2);
-}
-.bubble table { border-collapse: collapse; margin: 6px 0; font-size: 12px; }
-.bubble th, .bubble td { border: 1px solid var(--line); padding: 3px 7px; text-align: left; }
+/* 头部 */
+#head{flex:none;height:42px;display:flex;align-items:center;justify-content:space-between;gap:6px;
+  padding:0 6px 0 14px;background:var(--panel);border-bottom:1px solid var(--line)}
+#head .hTitle{display:flex;align-items:center;gap:8px;min-width:0}
+#head .hTitle .tt{font-family:var(--font-ui);font-size:13px;font-weight:800;letter-spacing:.02em;color:var(--fg);line-height:1.2}
+#head .dot{width:6px;height:6px;flex:none;border:1px solid var(--fg3);background:transparent;border-radius:0 !important;box-shadow:none}
+#head .dot.on{background:var(--signal);border-color:var(--signal)}
+#head .dot.off{border-style:dashed;border-color:var(--fg2);background:transparent}
+#head .hBtns{display:flex;align-items:center;gap:2px}
+#app .iconBtn{width:27px;height:27px;padding:0;display:grid;place-items:center;background:transparent;
+  border:0;color:var(--fg2);--cut:5px;cursor:pointer}
+#app .iconBtn:hover{background:var(--chip);color:var(--fg)}
+#app .iconBtn.danger:hover{color:var(--danger)}
+#app .iconBtn svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round}
 
-/* 智能体动作 / 阶段 */
-.acts { display: flex; flex-direction: column; gap: 4px; margin-bottom: 8px; }
-.act {
-  display: flex; align-items: flex-start; gap: 6px; font-size: 11.5px;
-  color: var(--fg2); background: var(--panel2); border: 1px solid var(--line);
-  border-radius: 7px; padding: 4px 8px;
-}
-.act .k { flex: none; font-weight: 700; }
-.act.ok .k { color: var(--ok); }
-.act.bad .k { color: var(--danger); }
-.phase {
-  font-size: 11.5px; color: var(--fg3); margin-bottom: 6px;
-  display: flex; align-items: center; gap: 6px;
-}
-.phase::before {
-  content: ""; width: 8px; height: 8px; border-radius: 50%;
-  border: 1.5px solid var(--fg3); border-top-color: transparent;
-  animation: spin .8s linear infinite;
-}
-@keyframes spin { to { transform: rotate(360deg); } }
+/* 当前网页 */
+#pageBar{flex:none;display:flex;align-items:center;gap:6px;padding:6px 12px;background:var(--paper);
+  border-bottom:1px solid var(--line);color:var(--fg2);font-family:var(--font-ui);font-size:10px;line-height:1.5;
+  white-space:nowrap;overflow:hidden}
+#pageBar::before{content:"// PAGE";flex:none;font-size:8px;font-weight:600;letter-spacing:.14em;color:var(--fg3)}
+#pageBar .pg{width:12px;height:12px;flex:none;fill:none;stroke:currentColor;stroke-width:1.5;color:var(--fg3)}
+#pageTitle{min-width:0;overflow:hidden;text-overflow:ellipsis}
 
-/* 打字指示 */
-.typing { display: inline-flex; gap: 3px; padding: 2px 0; }
-.typing i {
-  width: 5px; height: 5px; border-radius: 50%; background: var(--fg3);
-  animation: blink 1.2s infinite ease-in-out;
-}
-.typing i:nth-child(2) { animation-delay: .18s; }
-.typing i:nth-child(3) { animation-delay: .36s; }
-@keyframes blink { 0%, 60%, 100% { opacity: .28; } 30% { opacity: 1; } }
+/* 消息区：AI 回答 = 白纸细线；用户 = 墨块；都不做圆角/投影 */
+#msgs{flex:1;min-height:0;overflow-y:auto;overflow-x:hidden;padding:14px 12px 6px;
+  display:flex;flex-direction:column;gap:10px}
+#msgs::-webkit-scrollbar{width:8px}
+#msgs::-webkit-scrollbar-thumb{background:var(--line);border-radius:0 !important}
+#msgs::-webkit-scrollbar-track{background:transparent}
+#app .msg{display:flex;max-width:none;padding:0;background:transparent;border:0;color:inherit;
+  font-family:inherit;font-size:inherit;line-height:inherit;white-space:normal;word-break:normal}
+#app .msg.me{justify-content:flex-end}
+#app .msg.ai{justify-content:flex-start}
+#app .bubble{max-width:96%;padding:9px 11px;background:var(--panel);border:1px solid var(--line);color:var(--fg);
+  font-family:var(--font-text);font-size:12.5px;line-height:1.72;word-break:break-word;overflow-wrap:anywhere}
+#app .msg.me .bubble{background:var(--fg);border-color:var(--fg);color:var(--panel)}
+#app .bubble.notice{background:var(--paper);border:1px solid var(--fg);border-left:3px solid var(--signal);
+  color:var(--fg2);font-size:12px;line-height:1.75}
+#app .bubble.notice b{color:var(--fg)}
+#app .bubble p{margin:0 0 8px}
+#app .bubble p:last-child{margin-bottom:0}
+#app .bubble ul,#app .bubble ol{margin:4px 0 8px;padding-left:20px}
+#app .bubble li{margin:2px 0}
+#app .bubble h1,#app .bubble h2,#app .bubble h3{margin:11px 0 6px;font-family:var(--font-ui);font-size:13.5px;line-height:1.35;font-weight:700}
+#app .bubble h1:first-child,#app .bubble h2:first-child,#app .bubble h3:first-child{margin-top:0}
+#app .bubble code{background:var(--paper);border:1px solid var(--line);padding:0 4px;font-family:var(--font-mono);font-size:11px}
+#app .bubble pre{margin:7px 0;padding:9px 10px;background:var(--paper);border:1px solid var(--line);overflow-x:auto}
+#app .bubble pre code{background:none;border:0;padding:0;white-space:pre}
+#app .bubble a{color:var(--fg);text-decoration:underline;text-decoration-color:var(--signal);
+  text-decoration-thickness:.35em;text-underline-offset:-.16em;text-decoration-skip-ink:none}
+#app .bubble strong{color:var(--fg);font-weight:700}
+#app .bubble blockquote{margin:7px 0;padding:2px 0 2px 10px;border-left:3px solid var(--fg);color:var(--fg2)}
+#app .bubble table{border-collapse:collapse;margin:6px 0;font-size:11.5px}
+#app .bubble th,#app .bubble td{border:1px solid var(--line);padding:4px 7px;text-align:left}
+#app .bubble th{background:var(--paper);font-family:var(--font-ui);font-weight:600}
 
-.msgHint { display: block; margin-top: 6px; font-size: 11px; color: var(--fg3); }
+/* 智能体动作 / 阶段 / 打字 */
+#app .acts{display:flex;flex-direction:column;gap:5px;margin-bottom:9px}
+#app .act{display:flex;align-items:flex-start;gap:6px;padding:3px 8px;background:var(--chip);border:0;
+  color:var(--fg2);font-family:var(--font-ui);font-size:10.5px;line-height:1.6}
+#app .act .k{flex:none;font-weight:800;color:var(--fg)}
+#app .act.bad .k{background:var(--signal);color:var(--signal-on);padding:0 3px}
+#app .phase{display:flex;align-items:center;gap:6px;font-family:var(--font-ui);font-size:10.5px;color:var(--fg3);margin-bottom:7px;white-space:nowrap}
+#app .phase::before{content:"";width:5px;height:5px;flex:none;background:var(--signal);border:0;
+  border-radius:0 !important;animation:none}
+#app .typing{display:inline-flex;align-items:center;gap:3px;padding:2px 0}
+#app .typing i{width:4px;height:4px;background:var(--fg3);border-radius:0 !important;animation:ef-blink 1.2s infinite ease-in-out}
+#app .typing i:nth-child(2){animation-delay:.18s}
+#app .typing i:nth-child(3){animation-delay:.36s}
+@keyframes ef-blink{0%,60%,100%{opacity:.28}30%{opacity:1}}
+#app .msgHint{display:block;margin-top:6px;font-family:var(--font-ui);font-size:10px;color:var(--fg3)}
 
-/* 空对话引导 */
-.hintRow { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
-.hint {
-  border: 1px solid var(--line); background: var(--panel2); color: var(--fg2);
-  border-radius: 999px; padding: 3px 10px; font-size: 11.5px; cursor: pointer;
-}
-.hint:hover { border-color: var(--accent); color: var(--fg); }
+/* 建议动作 */
+#app .hintRow{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
+#app .hint{display:inline-flex;align-items:center;gap:5px;height:26px;padding:0 10px 0 8px;
+  background:var(--chip);border:0;color:var(--fg2);font-family:var(--font-ui);font-size:10.5px;font-weight:500;
+  cursor:pointer;--cut:5px;transition:background-color .16s var(--mech),color .12s}
+#app .hint:hover{background:var(--signal);color:var(--signal-on)}
 
-/* ---------------- 输入区 ---------------- */
-#foot {
-  flex: none; padding: 8px 10px 7px; border-top: 1px solid var(--line);
-  background: var(--panel);
-}
-#composer {
-  display: flex; align-items: flex-end; gap: 6px;
-  border: 1px solid var(--line); border-radius: var(--radius);
-  background: var(--panel2); padding: 5px 5px 5px 9px;
-  transition: border-color .15s;
-}
-#composer:focus-within { border-color: var(--accent); }
-#input {
-  flex: 1; min-width: 0; border: 0; outline: 0; resize: none; background: transparent;
-  color: var(--fg); font: inherit; line-height: 1.5; padding: 4px 0; max-height: 132px;
-  height: 26px; overflow-y: auto;
-}
-#input::placeholder { color: var(--fg3); }
-/* 输入框自己会随内容长高(autoGrow), 窄面板下再冒一根滚动条很脏 */
-#input::-webkit-scrollbar { width: 0; height: 0; }
-.send {
-  flex: none; width: 30px; height: 30px; border: 0; border-radius: 8px;
-  background: var(--accent); color: #fff; cursor: pointer; display: grid; place-items: center;
-}
-.send:disabled { opacity: .45; cursor: default; }
-.send svg { width: 15px; height: 15px; fill: currentColor; }
-#footHint { margin-top: 5px; font-size: 10.5px; color: var(--fg3); text-align: right; }
+/* 输入区 */
+#foot{flex:none;padding:9px 10px 8px;background:var(--panel);border-top:1px solid var(--line)}
+#composer{display:flex;align-items:flex-end;gap:6px;padding:5px 5px 5px 10px;background:var(--paper);
+  border:1px solid var(--line);transition:border-color .16s}
+#composer:focus-within{border-color:var(--fg);box-shadow:inset 0 -2px 0 var(--trace)}
+#app #composer #input{flex:1;min-width:0;height:26px;max-height:132px;margin:0;padding:4px 0;border:0;
+  outline:none;box-shadow:none;resize:none;overflow-y:auto;background:transparent;color:var(--fg);
+  font-family:var(--font-ui);font-size:12.5px;line-height:1.5}
+#app #composer #input:hover,#app #composer #input:focus{border:0;outline:none;background:transparent;color:var(--fg);box-shadow:none}
+#app #composer #input::placeholder{color:var(--fg3)}
+#app #composer #input::-webkit-scrollbar{width:0;height:0}
+#app #btnSend{flex:none;width:30px;height:30px;padding:0;display:grid;place-items:center;position:relative;
+  border:0 !important;background-color:transparent !important;
+  background-image:linear-gradient(var(--signal),var(--signal)),linear-gradient(var(--fg),var(--fg)) !important;
+  background-size:0% 100%,100% 100% !important;background-repeat:no-repeat !important;background-position:left top !important;
+  color:var(--panel) !important;--cut:6px;cursor:pointer;filter:none !important;
+  transition:background-size .28s var(--mech),color .12s .06s}
+#app #btnSend:hover,#app #btnSend:focus-visible{background-size:100% 100%,100% 100% !important;color:var(--signal-on) !important}
+#app #btnSend:disabled{opacity:.45;cursor:default}
+#app #btnSend svg{width:15px;height:15px;fill:currentColor;stroke:none}
+#app #btnStop{flex:none;width:30px;height:30px;padding:0;display:grid;place-items:center;background:var(--chip);
+  border:0;color:var(--fg2);--cut:6px;cursor:pointer}
+#app #btnStop:hover{color:var(--danger)}
+#app #btnStop svg{width:15px;height:15px;fill:none;stroke:currentColor;stroke-width:1.7}
+#footHint{margin-top:6px;text-align:right;color:var(--fg3);font-family:var(--font-ui);font-size:9.5px;letter-spacing:.04em}
 
 /* 窄面板(300px 左右)时收紧间距 */
-@media (max-width: 380px) {
-  #msgs { padding: 9px 9px 4px; }
-  .bubble { max-width: 96%; }
-  #footHint { display: none; }
+@media (max-width:380px){
+  #msgs{padding:10px 9px 4px}
+  #app .bubble{max-width:98%}
+  #footHint{display:none}
+  #pageBar{padding:5px 10px}
 }

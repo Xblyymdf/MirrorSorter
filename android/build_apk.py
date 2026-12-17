@@ -15,8 +15,9 @@ DST = os.path.join(BASE, "app", "src", "main", "assets", "python_src")
 SDK = os.path.join(os.path.dirname(BASE), "android-sdk")
 GRADLE_BAT = os.path.join(SDK, "gradle-8.5", "bin", "gradle.bat")
 JAVA_HOME = os.path.join(SDK, "jdk-17.0.20.1+1")
-WEB_FILES = ("app.js", "index.html", "style.css", "qrcode.js", "favicon.ico")
-WEB_DIRS = ("icons",)   # 图标贴图等子目录(整体递归同步)
+WEB_FILES = ("app.js", "index.html", "style.css", "reader.css", "endfield.css",
+              "start.html", "qrcode.js", "favicon.ico", "panel.html", "panel.js", "panel.css")
+WEB_DIRS = ("icons", "fonts")   # 图标贴图 / Saira 字体等子目录(整体递归同步)
 
 
 def sync_src():

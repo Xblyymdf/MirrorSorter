@@ -1,0 +1,637 @@
+/* 阅读优先布局 · v0.4.60（简约阅读器）
+   只在 html[data-ui="reader"] 下生效（由 app.js 的 prefs.ui 写入，设置 → 外观 可随时切回经典三栏）。
+   经典三栏的 style.css 原样保留；这里每条规则都带 html[data-ui="reader"] 前缀，互不污染。
+   ★ v0.4.60 起最终视觉由后加载的 endfield.css 接管（纸/墨/信号色/切角/编号）；
+      本文件留着读者布局的结构与旧样式底座；下面「设计口径」是 v0.4.59 的原稿，已被覆盖。
+
+   设计口径：
+     - 安静、留白、少字：界面只保留内容与必要操作，不放编号 / 英文标注 / 装饰线 / 标签贴纸。
+     - 表面层级：bg → panel → card → hover；1px 极细描边 + 14px 圆角，不画粗边框、不用重阴影。
+     - 强调色只用于激活态、主按钮、平台小圆点；其余全部中性灰。
+     - 字号收敛：11 辅助 / 12.5 正文 / 15.5 标题 / 21~24 面板标题；行高 1.6~1.85。 */
+
+/* ---------- 0. token ---------- */
+html[data-ui="reader"]{
+  --topH:40px; --railW:64px; --sideW:236px; --aiW:368px; --readW:800px; --streamW:1040px;
+  --cardThumb:204px; --r-card:14px;
+  --edge:color-mix(in srgb, var(--fg) 8%, transparent);
+  --edge2:color-mix(in srgb, var(--fg) 16%, transparent);
+  --card-hover:color-mix(in srgb, var(--card) 93%, var(--fg) 5%);
+  --ease:cubic-bezier(.2,.7,.2,1); --dur:160ms;
+  --shadow:0 1px 2px rgba(0,0,0,.16), 0 8px 24px -18px rgba(0,0,0,.5);
+  --shadow-lg:0 20px 60px -12px rgba(0,0,0,.45);
+}
+html[data-ui="reader"][data-theme="light"]{
+  --shadow:0 1px 2px rgba(20,30,60,.04), 0 8px 24px -18px rgba(20,30,60,.2);
+  --shadow-lg:0 20px 60px -16px rgba(20,30,60,.22);
+}
+html[data-ui="reader"] body{font-size:12.5px;line-height:1.6;background:var(--bg)}
+html[data-ui="reader"] .meta,
+html[data-ui="reader"] .stats,
+html[data-ui="reader"] .scRow b,
+html[data-ui="reader"] .rdMeta,
+html[data-ui="reader"] .fhCount,
+html[data-ui="reader"] .ltHot,
+html[data-ui="reader"] .ltM{font-variant-numeric:tabular-nums}
+
+/* 经典三栏下：阅读优先专属节点一律不显示 */
+html:not([data-ui="reader"]) #btnSearchAi,
+html:not([data-ui="reader"]) #viewSwitch,
+html:not([data-ui="reader"]) #btnFocus,
+html:not([data-ui="reader"]) #btnAiDrawer,
+html:not([data-ui="reader"]) #btnRailToggle,
+html:not([data-ui="reader"]) #feedHead,
+html:not([data-ui="reader"]) #listTabs,
+html:not([data-ui="reader"]) #readerMask,
+html:not([data-ui="reader"]) #readerPanel,
+html:not([data-ui="reader"]) #focusExit,
+html:not([data-ui="reader"]) #kbdHelp{display:none !important}
+
+/* ---------- 1. 顶栏 ---------- */
+html[data-ui="reader"] #topbar{
+  height:var(--topH);display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:12px;
+  padding:0 12px 0 10px;background:var(--panel);border-bottom:1px solid var(--edge);position:relative;z-index:90}
+html[data-ui="reader"] #topLeft{flex:none;display:flex;align-items:center;gap:6px;min-width:0}
+html[data-ui="reader"] #topLeft .logo{gap:8px}
+html[data-ui="reader"] #topLeft .logo .logo-mark{width:20px;height:20px;color:var(--accent-ink);padding:0;background:none;border-radius:0}
+html[data-ui="reader"] #topLeft .logo .ltxt{font-size:13.5px;font-weight:600;letter-spacing:.01em;color:var(--fg)}
+html[data-ui="reader"] #topLeft .logo .ltxt::after{content:none}
+html[data-ui="reader"] #toggleLeft{width:28px;height:28px}
+html[data-ui="reader"] #toggleLeft.collapsed .ic{transform:none}
+html[data-ui="reader"] .iconBtn{width:28px;height:28px;border-radius:8px}
+html[data-ui="reader"] .iconBtn:hover{background:color-mix(in srgb, var(--fg) 7%, transparent);border-color:transparent;color:var(--fg)}
+html[data-ui="reader"] #viewSwitch{display:inline-flex;align-items:center;gap:2px;margin-left:6px;flex:none;
+  background:color-mix(in srgb, var(--bg) 55%, transparent);border:1px solid var(--edge);border-radius:9px;padding:2px}
+html[data-ui="reader"] #viewSwitch button{height:24px;padding:0 11px;border:0;border-radius:7px;
+  background:transparent;color:var(--fg2);font-size:11.5px;font-weight:500;line-height:24px;
+  transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
+html[data-ui="reader"] #viewSwitch button:hover{color:var(--fg)}
+html[data-ui="reader"] #viewSwitch button.on{background:var(--card);color:var(--fg);font-weight:600;box-shadow:0 1px 2px rgba(0,0,0,.18)}
+
+/* 搜索 */
+html[data-ui="reader"] #topSearch{justify-self:center;width:min(540px,100%);min-width:0;height:32px;gap:6px;
+  background:color-mix(in srgb, var(--bg) 55%, transparent);border:1px solid var(--edge);border-radius:10px;
+  padding:0 4px 0 11px;
+  transition:border-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease),background-color var(--dur) var(--ease)}
+html[data-ui="reader"] #topSearch:focus-within{border-color:var(--accent-ink);background:var(--bg);
+  box-shadow:0 0 0 3px var(--accent-soft)}
+html[data-ui="reader"] #topSearch .ic{width:14px;height:14px;color:var(--fg3)}
+html[data-ui="reader"] #topSearch input{font-size:12.5px;height:100%}
+html[data-ui="reader"] #topSearch input::placeholder{color:var(--fg3)}
+html[data-ui="reader"] #btnSearchAi{display:flex;align-items:center;justify-content:center;width:24px;height:24px;
+  padding:0;border:0;border-radius:6px;background:transparent;flex:none;color:var(--fg3)}
+html[data-ui="reader"] #btnSearchAi:hover{background:var(--accent-soft);color:var(--accent-ink)}
+html[data-ui="reader"] #topSearch .searchBtn{flex:none;height:24px;border:0;border-radius:7px;padding:0 10px;
+  background:var(--accent-soft);color:var(--accent-ink);font-size:11.5px;font-weight:600;line-height:24px}
+html[data-ui="reader"] #topSearch .searchBtn:hover{background:var(--accent-soft2);border-color:transparent;color:var(--accent-ink)}
+
+html[data-ui="reader"] #topRightWrap{flex:none;gap:6px;justify-content:flex-end}
+html[data-ui="reader"] #listTools{padding-left:0;border-left:0;gap:2px}
+html[data-ui="reader"] #topRight{border-left:0;padding-left:0;margin-left:0;gap:2px}
+html[data-ui="reader"] #sortSel,
+html[data-ui="reader"] #modeSel{height:28px;color:var(--fg2);font-size:11.5px;border-radius:7px;
+  padding:0 22px 0 8px;background-position:right 7px center;border:1px solid transparent;background-color:transparent}
+html[data-ui="reader"] #sortSel:hover,
+html[data-ui="reader"] #modeSel:hover{background-color:color-mix(in srgb, var(--fg) 6%, transparent);border-color:transparent;color:var(--fg)}
+html[data-ui="reader"] #btnRefresh{height:28px;font-size:11.5px;padding:0 8px;border:0;color:var(--fg2);border-radius:7px;background:transparent}
+html[data-ui="reader"] #btnRefresh:hover{background:color-mix(in srgb, var(--fg) 6%, transparent);color:var(--fg);border-color:transparent}
+html[data-ui="reader"] #btnClearPool{height:28px;font-size:11.5px;padding:0 8px;border:0;border-radius:7px;color:var(--fg2);background:transparent}
+html[data-ui="reader"] #btnClearPool:hover{background:color-mix(in srgb, var(--danger) 10%, transparent);color:var(--danger);border-color:transparent}
+html[data-ui="reader"] #btnFocus{width:28px;height:28px}
+/* AI 按钮：只留图标，不堆文字 */
+html[data-ui="reader"] #btnAiDrawer{display:inline-flex;align-items:center;justify-content:center;width:30px;height:28px;padding:0;
+  border:0;border-radius:8px;background:var(--accent-soft);color:var(--accent-ink);flex:none;
+  transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
+html[data-ui="reader"] #btnAiDrawer span,
+html[data-ui="reader"] #btnAiDrawer kbd{display:none}
+html[data-ui="reader"] #btnAiDrawer .ic{width:15px;height:15px;color:currentColor}
+html[data-ui="reader"] #btnAiDrawer:hover{background:var(--accent-soft2);color:var(--accent-ink)}
+html[data-ui="reader"] body.ai-open #btnAiDrawer{background:var(--accent-soft2);box-shadow:inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent)}
+html[data-ui="reader"] #toggleRight{display:none}
+html[data-ui="reader"] #topAvatars .tava{width:28px;height:28px}
+html[data-ui="reader"] #topAvatars .tava .ava{width:22px;height:22px;font-size:10px;box-shadow:none}
+html[data-ui="reader"] #srcChip{border:0;background:var(--accent-soft);color:var(--accent-ink);font-size:11px;height:24px;padding:0 8px;border-radius:7px}
+html[data-ui="reader"] .backBtn{border:0;font-size:12px;height:28px;border-radius:7px}
+html[data-ui="reader"] .backBtn:hover{background:color-mix(in srgb, var(--fg) 6%, transparent)}
+
+/* ---------- 2. 骨架：图标轨 + 内容 + AI 抽屉 ---------- */
+html[data-ui="reader"] #shell{grid-template-columns:var(--railW) minmax(0,1fr);position:relative}
+html[data-ui="reader"] .splitter{display:none}
+html[data-ui="reader"] #center{min-width:0;background:transparent}
+html[data-ui="reader"] .side.left{width:var(--railW);margin:0;border-radius:0;border:0;border-right:1px solid var(--edge);
+  background:var(--panel);box-shadow:none;overflow:hidden;z-index:50}
+html[data-ui="reader"] .side.left::-webkit-scrollbar{width:5px}
+
+@media (min-width:861px){
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft{align-items:center;padding:8px 0;gap:2px}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft > .railTop,
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft > .railSec.grow,
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft > #railSettingsNav,
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .railCap{display:none}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .railSec{padding:0;gap:2px;align-items:center;width:100%;flex:none}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav{position:relative;width:40px;height:40px;
+    padding:0;justify-content:center;font-size:0;gap:0;border-radius:10px;border:0;background:transparent;color:var(--fg2);flex:none;
+    transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav .ic{width:18px;height:18px}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav .rl{display:none}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav .badge{position:absolute;top:3px;right:3px;
+    min-width:15px;height:15px;line-height:15px;font-size:9.5px;margin:0;padding:0 4px;border-radius:999px;
+    background:var(--accent-strong);color:#fff}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav:hover{background:color-mix(in srgb, var(--fg) 6%, transparent);color:var(--fg)}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav.on{background:var(--accent-soft);color:var(--accent-ink)}
+  html[data-ui="reader"] #railLeft #btnSettings,
+  html[data-ui="reader"] #railLeft #btnCheckUpdate{margin:0;flex:none}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .railFoot{border-top:1px solid var(--edge);
+    width:100%;margin-top:auto;padding:8px 0 2px;justify-content:center}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .railFoot .me{flex:none;width:40px;height:38px;padding:0;justify-content:center;border-radius:10px}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .railFoot .nm{display:none}
+  html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .railFoot .me .ava{width:28px;height:28px;font-size:11px;
+    background:var(--accent-soft);color:var(--accent-ink);font-weight:600;box-shadow:none}
+  @media (hover:hover) and (pointer:fine){
+    html[data-ui="reader"] body:not(.rail-open):not(.in-settings) #railLeft .nav:hover::after{
+      content:attr(data-tip);position:absolute;left:calc(100% + 10px);top:50%;transform:translateY(-50%);
+      font-size:11.5px;line-height:1;font-weight:500;padding:7px 10px;border-radius:8px;white-space:nowrap;
+      background:var(--card);color:var(--fg);border:1px solid var(--edge2);
+      box-shadow:0 8px 24px rgba(0,0,0,.28);z-index:120;opacity:1;pointer-events:none}
+  }
+  /* 展开完整侧栏 = 浮层，不挤内容。fixed 会脱离网格 → #shell 退回单列 */
+  html[data-ui="reader"] body.rail-open:not(.in-settings) #shell{grid-template-columns:minmax(0,1fr)}
+  html[data-ui="reader"] body.rail-open .side.left{position:fixed;left:0;top:var(--topH);bottom:0;width:var(--sideW);
+    height:auto;margin:0;border-radius:0;z-index:80;overflow:auto;padding:6px 0 8px;
+    background:var(--panel);border:0;border-right:1px solid var(--edge);box-shadow:24px 0 60px rgba(0,0,0,.32);animation:railIn 160ms var(--ease)}
+  /* v0.4.80: 设置页的侧栏是常驻停靠的（in-settings），不需要黑罩；原来 rail-open 的黑罩会一直留在设置页上，
+     必须点一下屏幕才消失。 */
+  html[data-ui="reader"] body.rail-open:not(.in-settings) #scrim{display:block;z-index:70;background:rgba(0,0,0,.38)}
+  html[data-ui="reader"] body.rail-open #railLeft .nav{width:auto}
+  html[data-ui="reader"] body.rail-open #railLeft > #btnRailToggle,
+  html[data-ui="reader"] body.rail-open #railLeft > #btnSettings,
+  html[data-ui="reader"] body.rail-open #railLeft > #btnCheckUpdate{margin:0 8px 2px}
+  html[data-ui="reader"] body.rail-open #railLeft .nav.railToggle{font-weight:600;color:var(--fg2)}
+  html[data-ui="reader"] body.rail-open #railLeft .nav.railToggle:hover{color:var(--fg)}
+  @keyframes railIn{from{transform:translateX(-12px);opacity:.4}to{transform:none;opacity:1}}
+
+  /* 设置页：侧栏常驻展开 */
+  html[data-ui="reader"] body.in-settings #shell{grid-template-columns:var(--sideW) minmax(0,1fr)}
+  html[data-ui="reader"] body.in-settings .side.left{position:relative;left:auto;top:auto;width:var(--sideW);
+    margin:0;height:auto;border-radius:0;background:var(--panel);border:0;border-right:1px solid var(--edge);box-shadow:none;overflow:auto;animation:none}
+  html[data-ui="reader"] body.in-settings #railLeft > #btnRailToggle{display:none}
+  html[data-ui="reader"] body.in-settings #railSettingsNav{display:flex;flex-direction:column;flex:1;min-height:0;padding:0 8px 8px}
+  html[data-ui="reader"] #railSettingsNav .svHead{padding:14px 10px 8px;font-size:14px;font-weight:600;color:var(--fg);
+    border-bottom:1px solid var(--edge);margin-bottom:6px}
+  html[data-ui="reader"] #railSettingsNav .svItem{font-size:12.5px;padding:8px 10px;border-radius:8px;color:var(--fg2);gap:9px}
+  html[data-ui="reader"] #railSettingsNav .svItem:hover{background:color-mix(in srgb, var(--fg) 6%, transparent);color:var(--fg)}
+  html[data-ui="reader"] #railSettingsNav .svItem.on{background:var(--accent-soft);color:var(--accent-ink);font-weight:600}
+  html[data-ui="reader"] #railSettingsNav .svVer{padding:10px 10px 2px;font-size:11px;color:var(--fg3)}
+
+  html[data-ui="reader"] .statCard{background:var(--card);border:1px solid var(--edge);border-radius:10px;padding:10px 12px;box-shadow:none}
+  html[data-ui="reader"] .railCap{font-size:11px;color:var(--fg3);margin:12px 8px 4px}
+  html[data-ui="reader"] .nav{font-size:12.5px;border-radius:8px}
+  html[data-ui="reader"] body.rail-open .nav.on{background:var(--accent-soft);color:var(--accent-ink);font-weight:600;box-shadow:none}
+  html[data-ui="reader"] .railFoot{border-top:1px solid var(--edge)}
+
+  /* AI 抽屉：默认收起，368px 浮层 */
+  html[data-ui="reader"] .side.right{position:fixed;top:var(--topH);right:0;bottom:0;width:var(--aiW);max-width:100vw;
+    z-index:100;display:flex;border-left:1px solid var(--edge);
+    background:var(--panel);box-shadow:-20px 0 60px rgba(0,0,0,.35);transform:translateX(103%);visibility:hidden;
+    transition:transform 180ms var(--ease),visibility 0s linear 180ms}
+  html[data-ui="reader"] body.ai-open .side.right{transform:none;visibility:visible;
+    transition:transform 180ms var(--ease),visibility 0s}
+  html[data-ui="reader"] .side.right .sidehead{height:46px;border-bottom:1px solid var(--edge);padding:0 8px 0 14px}
+  html[data-ui="reader"] .side.right .sidehead .convBtn{font-size:13.5px;font-weight:600}
+  html[data-ui="reader"] .sidehead .iconBtn{width:28px;height:28px}
+  html[data-ui="reader"] #msgs{padding:14px;gap:10px}
+  html[data-ui="reader"] .chatWelcome{margin:auto 0;padding:22px 14px;gap:8px}
+  html[data-ui="reader"] .chatWelcome .cwIcon{width:42px;height:42px;border-radius:12px;background:var(--accent-soft);color:var(--accent-ink)}
+  html[data-ui="reader"] .chatWelcome .cwIcon .ic{width:20px;height:20px}
+  html[data-ui="reader"] .chatWelcome b{font-size:14.5px;font-weight:600}
+  html[data-ui="reader"] .chatWelcome > span{display:none}
+  html[data-ui="reader"] .chatWelcome .cwChips{gap:6px;margin-top:8px}
+  html[data-ui="reader"] .chatWelcome .cwChips button{font-size:11.5px;padding:5px 10px;border-radius:999px;
+    background:transparent;border:1px solid var(--edge);color:var(--fg2)}
+  html[data-ui="reader"] .chatWelcome .cwChips button:hover{color:var(--accent-ink);border-color:color-mix(in srgb, var(--accent) 45%, transparent);background:var(--accent-soft)}
+  html[data-ui="reader"] .msg{border-radius:12px;font-size:12.5px;line-height:1.65;padding:8px 11px}
+  html[data-ui="reader"] .msg.me{align-self:flex-end;background:var(--accent-strong);color:#fff;border:0}
+  html[data-ui="reader"] .msg.ai{align-self:flex-start;background:var(--card);border:1px solid var(--edge);max-width:96%}
+  html[data-ui="reader"] .chatrow{padding:10px 12px 12px;border-top:1px solid var(--edge);background:transparent;gap:8px}
+  html[data-ui="reader"] .chatrow input{height:36px;border-radius:10px;background:var(--bg);border:1px solid var(--edge);padding:0 11px}
+  html[data-ui="reader"] .chatrow input:focus{border-color:var(--accent-ink);background:var(--bg);box-shadow:0 0 0 3px var(--accent-soft)}
+  html[data-ui="reader"] #chatSend{width:32px;height:32px;border-radius:9px;border:0;background:var(--accent-strong);color:#fff}
+  html[data-ui="reader"] #chatSend:hover{filter:brightness(1.08);border-color:transparent}
+}
+
+/* ---------- 3. 信息流刊头（只留日期 + 标题） ---------- */
+html[data-ui="reader"] #feedHead{position:relative;flex:none;width:100%;max-width:var(--streamW);margin:0 auto;padding:22px 28px 6px}
+html[data-ui="reader"] #feedHead[hidden]{display:none}
+html[data-ui="reader"] .fhTop{margin-bottom:0}
+html[data-ui="reader"] .fhKicker{font-size:11.5px;font-weight:400;color:var(--fg3);letter-spacing:0}
+html[data-ui="reader"] .fhKicker::before{content:none}
+html[data-ui="reader"] .fhRule,
+html[data-ui="reader"] .fhCount,
+html[data-ui="reader"] .fhSub{display:none}
+html[data-ui="reader"] .fhTitle{margin:4px 0 0;font-size:24px;font-weight:650;line-height:1.3;letter-spacing:0;color:var(--fg)}
+html[data-ui="reader"] .fhGrad{color:inherit}
+html[data-ui="reader"] #feedHead[data-layout="compact"]{padding:16px 28px 4px}
+html[data-ui="reader"] #feedHead[data-layout="compact"] .fhTitle{font-size:20px}
+
+/* ---------- 4. 收藏 / 稍后读 ---------- */
+html[data-ui="reader"] #listTabs{flex:none;display:flex;align-items:center;gap:4px;padding:12px 28px 0;
+  width:100%;max-width:var(--streamW);margin:0 auto}
+html[data-ui="reader"] #listTabs[hidden]{display:none}
+html[data-ui="reader"] #listTabs button{display:inline-flex;align-items:center;gap:5px;height:28px;padding:0 11px;
+  border:0;border-radius:8px;background:transparent;color:var(--fg2);font-size:12px;font-weight:500}
+html[data-ui="reader"] #listTabs button:hover{background:color-mix(in srgb, var(--fg) 6%, transparent);color:var(--fg)}
+html[data-ui="reader"] #listTabs button.on{background:var(--accent-soft);color:var(--accent-ink);font-weight:600}
+html[data-ui="reader"] #listTabs button .ic{width:14px;height:14px}
+
+/* ---------- 5. 阅读流 ---------- */
+html[data-ui="reader"] #list{display:flex;flex-direction:column;gap:12px;padding:12px 28px 64px;overflow:auto;
+  align-content:flex-start;grid-template-columns:none;scrollbar-gutter:stable;background:transparent}
+html[data-ui="reader"] #list.hidden{display:none}
+
+html[data-ui="reader"] #list .card{position:relative;flex:0 0 auto;width:100%;max-width:calc(var(--streamW) - 56px);margin:0 auto;
+  display:grid;grid-template-columns:var(--cardThumb) minmax(0,1fr);
+  grid-template-areas:"thumb title" "thumb meta" "thumb desc";
+  column-gap:18px;row-gap:4px;align-items:start;gap:4px 18px;
+  padding:16px;border:1px solid var(--edge);border-radius:var(--r-card);
+  background:var(--card);box-shadow:none;
+  transition:transform var(--dur) var(--ease),border-color var(--dur) var(--ease),background-color var(--dur) var(--ease),box-shadow var(--dur) var(--ease);
+  animation:cardIn .32s var(--ease) backwards}
+@keyframes cardIn{from{opacity:0;transform:translateY(8px)}to{opacity:1;transform:none}}
+html[data-ui="reader"] #list .card:hover{transform:translateY(-1px);border-color:var(--edge2);background:var(--card-hover);box-shadow:var(--shadow)}
+html[data-ui="reader"] #list .card.sel{border-color:color-mix(in srgb, var(--accent) 60%, transparent);box-shadow:0 0 0 2px var(--accent-soft)}
+html[data-ui="reader"] #list .card.read{opacity:.72}
+html[data-ui="reader"] #list .card.read:hover{opacity:1}
+html[data-ui="reader"] #list .card.read h3 .t{color:var(--fg2);font-weight:500}
+html[data-ui="reader"] #list .card.read .thumb img{filter:saturate(.72) brightness(.86)}
+html[data-ui="reader"] #list .card .media,
+html[data-ui="reader"] #list .card .col{display:contents}
+
+/* 直播卡保留简单纵向排版 */
+html[data-ui="reader"] #list .card.live{display:flex;flex-direction:column;gap:8px}
+html[data-ui="reader"] #list .card.live .media{display:flex;gap:18px;align-items:flex-start}
+html[data-ui="reader"] #list .card.live .col{display:flex;flex-direction:column;gap:4px;min-width:0;flex:1}
+html[data-ui="reader"] #list .card.live .thumb{width:var(--cardThumb);flex:none}
+
+/* 标题 / 平台小圆点 / 元信息 / 摘要 */
+html[data-ui="reader"] #list .card h3{grid-area:title;margin:0;display:flex;align-items:center;gap:8px;flex-wrap:nowrap;
+  font-size:15.5px;line-height:1.5;font-weight:600;letter-spacing:0;min-width:0}
+html[data-ui="reader"] #list .card h3 .t{min-width:0;display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;
+  overflow:hidden;cursor:pointer;color:var(--fg);transition:color var(--dur) var(--ease)}
+html[data-ui="reader"] #list .card:hover h3 .t{color:var(--fg)}
+html[data-ui="reader"] #list .card h3 .pb{flex:none;width:6px;height:6px;min-width:0;padding:0;border:0;border-radius:50%;
+  font-size:0;line-height:0;letter-spacing:0;color:transparent;overflow:hidden;background:var(--pb-c,var(--fg3))}
+html[data-ui="reader"] #list .card .pb.bili{--pb-c:#fb7299}
+html[data-ui="reader"] #list .card .pb.tb{--pb-c:#5aa1ff}
+html[data-ui="reader"] #list .card .pb.xhh{--pb-c:#ffb13d}
+html[data-ui="reader"] #list .card .pb.live{--pb-c:#ff5f6d}
+html[data-ui="reader"] #list .card .pb.follow{--pb-c:var(--accent-ink)}
+html[data-ui="reader"][data-theme="light"] #list .card .pb.bili{--pb-c:#c8395f}
+html[data-ui="reader"][data-theme="light"] #list .card .pb.tb{--pb-c:#2c62a8}
+html[data-ui="reader"][data-theme="light"] #list .card .pb.xhh{--pb-c:#8a6410}
+html[data-ui="reader"][data-theme="light"] #list .card .pb.live{--pb-c:#c02b3c}
+html[data-ui="reader"][data-srcacc="1"] #list .card .pb{--pb-c:var(--accent-ink)}
+
+html[data-ui="reader"] #list .card .thumb{grid-area:thumb;width:100%;aspect-ratio:16/9;border-radius:10px;overflow:hidden;position:relative;
+  background:linear-gradient(135deg, hsl(var(--ph,220) 24% 18%), hsl(var(--ph,220) 20% 12%));cursor:pointer}
+html[data-ui="reader"][data-theme="light"] #list .card .thumb{background:linear-gradient(135deg, hsl(var(--ph,220) 30% 88%), hsl(var(--ph,220) 24% 94%))}
+html[data-ui="reader"] #list .card .thumb img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;
+  transition:opacity .35s var(--ease),transform .6s var(--ease)}
+html[data-ui="reader"] #list .card .thumb img.ok{opacity:1}
+html[data-ui="reader"] #list .card:hover .thumb img.ok{transform:scale(1.035)}
+html[data-ui="reader"] #list .card .stats{display:none}
+html[data-ui="reader"] #list .card .thumb .dur{top:auto;bottom:6px;right:6px;font-size:10px;line-height:16px;
+  padding:0 5px;border-radius:5px;background:rgba(0,0,0,.68);color:#fff;z-index:2}
+html[data-ui="reader"] #list .card .meta{grid-area:meta;display:flex;align-items:center;gap:5px;flex-wrap:wrap;
+  font-size:11.5px;color:var(--fg3);line-height:1.5;max-width:none}
+html[data-ui="reader"] #list .card .meta .au{color:var(--fg2);font-weight:500}
+html[data-ui="reader"] #list .card .desc{grid-area:desc;font-size:13px;line-height:1.65;color:var(--fg2);
+  display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden;max-width:78ch;text-wrap:pretty}
+html[data-ui="reader"] #list .card .reason,
+html[data-ui="reader"] #list .card .tpanel,
+html[data-ui="reader"] #list .card .byline,
+html[data-ui="reader"] #list .card .bdesc{display:none}
+html[data-ui="reader"] #list .card .pf{color:var(--fg2);background:var(--panel2);font-size:10px;border-radius:4px;line-height:15px;padding:0 4px}
+
+/* 文字帖（无封面） */
+html[data-ui="reader"] #list .card.text{grid-template-columns:minmax(0,1fr);
+  grid-template-areas:"title" "meta" "desc";padding:18px 20px}
+html[data-ui="reader"] #list .card.text h3{font-size:16.5px;line-height:1.5;font-weight:600}
+html[data-ui="reader"] #list .card.text .desc{-webkit-line-clamp:3;font-size:13px;color:var(--fg2)}
+
+/* 头条卡：大封面 + 标题，不加任何标签/遮罩 */
+html[data-ui="reader"] #list .card.hero{display:flex;flex-direction:column;align-items:stretch;gap:0;padding:0 0 20px;overflow:hidden;
+  border-radius:16px;max-width:calc(var(--streamW) - 56px)}
+html[data-ui="reader"] #list .card.hero .media,
+html[data-ui="reader"] #list .card.hero .col{display:contents}
+html[data-ui="reader"] #list .card.hero .thumb{order:1;width:100%;aspect-ratio:21/8.2;min-height:200px;max-height:360px;border-radius:0;box-shadow:none}
+html[data-ui="reader"] #list .card.hero h3{order:2;padding:18px 22px 0;font-size:22px;line-height:1.42;font-weight:650;gap:9px}
+html[data-ui="reader"] #list .card.hero .meta{order:3;padding:8px 22px 0}
+html[data-ui="reader"] #list .card.hero .desc{order:4;padding:6px 22px 0;font-size:13.5px;line-height:1.7;-webkit-line-clamp:2;max-width:80ch}
+
+/* 双栏：纵向卡片，头条横跨两栏 */
+html[data-ui="reader"] #list.dual{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:14px;
+  padding:12px 28px 64px;align-items:start;align-content:start;width:100%;max-width:calc(var(--streamW) + 40px);margin:0 auto}
+html[data-ui="reader"] #list.dual .card{max-width:none;margin:0;display:flex;flex-direction:column;align-items:stretch;gap:0;padding:0 0 14px;
+  overflow:hidden;border-radius:var(--r-card)}
+html[data-ui="reader"] #list.dual .card .media,
+html[data-ui="reader"] #list.dual .card .col{display:contents}
+html[data-ui="reader"] #list.dual .card .thumb{order:1;width:100%;aspect-ratio:16/8.8;border-radius:0}
+html[data-ui="reader"] #list.dual .card h3{order:2;padding:13px 15px 0;font-size:15px;line-height:1.5}
+html[data-ui="reader"] #list.dual .card .meta{order:3;padding:7px 15px 0}
+html[data-ui="reader"] #list.dual .card .desc{order:4;padding:5px 15px 0;font-size:12.5px;line-height:1.65}
+html[data-ui="reader"] #list.dual .card.hero{grid-column:1/-1;padding-bottom:20px}
+html[data-ui="reader"] #list.dual .card.hero .thumb{aspect-ratio:21/8}
+html[data-ui="reader"] #list.dual .card.hero h3{padding:17px 22px 0;font-size:21px}
+html[data-ui="reader"] #list.dual .card.hero .meta{padding:8px 22px 0}
+html[data-ui="reader"] #list.dual .card.hero .desc{padding:6px 22px 0;font-size:13px}
+html[data-ui="reader"] #list.dual .card.text{padding:16px 18px}
+
+/* 画廊（大图） */
+html[data-ui="reader"] #list.big{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;
+  padding:12px 28px 64px;width:100%;max-width:calc(var(--streamW) + 40px);margin:0 auto;align-content:start}
+html[data-ui="reader"] #list.big .card{max-width:none;margin:0;display:flex;flex-direction:column;align-items:stretch;gap:0;padding:0 0 14px;
+  overflow:hidden;border-radius:var(--r-card)}
+html[data-ui="reader"] #list.big .card .media,
+html[data-ui="reader"] #list.big .card .col{display:contents}
+html[data-ui="reader"] #list.big .card .thumb{order:1;width:100%;aspect-ratio:16/9.8;border-radius:0}
+html[data-ui="reader"] #list.big .card h3{order:2;padding:12px 14px 0;font-size:14.5px;line-height:1.5}
+html[data-ui="reader"] #list.big .card .byline{display:flex;align-items:center;gap:6px;order:3;padding:7px 14px 0;
+  font-size:11.5px;color:var(--fg2);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:100%}
+html[data-ui="reader"] #list.big .card .col .meta{display:none}
+html[data-ui="reader"] #list.big .card .desc{display:none}
+html[data-ui="reader"] #list.big .card .bdesc{display:-webkit-box;order:4;padding:4px 14px 0;font-size:12px;line-height:1.6;
+  color:var(--fg2);-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+html[data-ui="reader"] #list.big .card.text .tpanel{order:1;display:block;width:100%;aspect-ratio:16/9.8;padding:16px;overflow:hidden;
+  background:var(--panel2);border-bottom:1px solid var(--edge)}
+html[data-ui="reader"] #list.big .card.text .tpanel .tq{font-size:13px;line-height:1.75;color:var(--fg2);
+  display:-webkit-box;-webkit-line-clamp:5;-webkit-box-orient:vertical;overflow:hidden}
+html[data-ui="reader"] #list.big .card.text h3{order:2}
+html[data-ui="reader"] #list.big .card.text .col .meta{display:block;order:3;padding:7px 14px 14px;font-size:11.5px;color:var(--fg2)}
+
+/* 紧凑模式：纯标题列表 */
+html[data-ui="reader"] #list.compact{display:flex;flex-direction:column;gap:0;padding:8px 28px 64px}
+html[data-ui="reader"] #list.compact .card{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;
+  column-gap:16px;min-height:44px;padding:10px 14px;width:100%;max-width:calc(var(--streamW) - 56px);margin:0 auto;
+  border:0;border-bottom:1px solid var(--edge);border-radius:0;background:transparent;box-shadow:none}
+html[data-ui="reader"] #list.compact .card:hover{background:color-mix(in srgb, var(--fg) 4%, transparent);transform:none;border-color:var(--edge);box-shadow:none}
+html[data-ui="reader"] #list.compact .card.sel{background:var(--accent-soft);box-shadow:none}
+html[data-ui="reader"] #list.compact .card .media,
+html[data-ui="reader"] #list.compact .card .col{display:contents}
+html[data-ui="reader"] #list.compact .card h3{grid-column:1;grid-row:1;font-size:13.5px;font-weight:500;line-height:1.5;min-width:0}
+html[data-ui="reader"] #list.compact .card h3 .t{display:block;white-space:nowrap;text-overflow:ellipsis;-webkit-line-clamp:unset;overflow:hidden}
+html[data-ui="reader"] #list.compact .card .meta{grid-column:2;grid-row:1;font-size:11px;color:var(--fg3);white-space:nowrap;
+  max-width:38ch;overflow:hidden;text-overflow:ellipsis;flex-wrap:nowrap;display:block}
+html[data-ui="reader"] #list.compact .card .thumb,
+html[data-ui="reader"] #list.compact .card .desc,
+html[data-ui="reader"] #list.compact .card .reason,
+html[data-ui="reader"] #list.compact .card .tpanel,
+html[data-ui="reader"] #list.compact .card .bdesc,
+html[data-ui="reader"] #list.compact .card .byline{display:none}
+html[data-ui="reader"] #list.compact .card:hover .meta,
+html[data-ui="reader"] #list.compact .card:focus-within .meta{opacity:0}
+html[data-ui="reader"] #list.compact .card.read{opacity:1}
+html[data-ui="reader"] #list.compact .card.read h3 .t{color:var(--fg3);font-weight:400}
+html[data-ui="reader"] #list.compact .card.unread::before{content:"";position:absolute;left:2px;top:50%;margin-top:-3px;
+  width:5px;height:5px;border-radius:50%;background:var(--accent-ink)}
+html[data-ui="reader"] #list.compact .card.text{display:grid;padding:10px 14px;background:transparent;border-bottom:1px solid var(--edge)}
+
+/* 悬停动作条：三个主操作 + … 收其余 */
+@media (hover:hover) and (pointer:fine){
+  html[data-ui="reader"] #list .card .acts{position:absolute;right:12px;bottom:12px;display:flex;gap:2px;align-items:center;
+    padding:3px;border-radius:11px;border:1px solid var(--edge2);flex-wrap:nowrap;overflow:visible;
+    background:var(--panel);box-shadow:0 8px 24px rgba(0,0,0,.28);
+    opacity:0;transform:translateY(4px);pointer-events:none;z-index:6;
+    transition:opacity var(--dur) var(--ease),transform var(--dur) var(--ease)}
+  html[data-ui="reader"] #list .card:hover .acts,
+  html[data-ui="reader"] #list .card:focus-within .acts,
+  html[data-ui="reader"] #list .card.sel .acts,
+  html[data-ui="reader"] #list .card.more-open .acts{opacity:1;transform:none;pointer-events:auto}
+  html[data-ui="reader"] #list .card.more-open .acts{flex-wrap:wrap;justify-content:flex-end;max-width:calc(100% - 22px)}
+  html[data-ui="reader"] #list .card.hero .acts,
+  html[data-ui="reader"] #list.dual .card .acts,
+  html[data-ui="reader"] #list.big .card .acts{top:12px;right:12px;bottom:auto}
+  html[data-ui="reader"] #list .card.hero .acts{top:14px;right:14px}
+  html[data-ui="reader"] #list.compact .card .acts{top:50%;bottom:auto;right:10px;transform:translateY(-50%)}
+  html[data-ui="reader"] #list.compact .card:hover .acts,
+  html[data-ui="reader"] #list.compact .card.more-open .acts,
+  html[data-ui="reader"] #list.compact .card.sel .acts{transform:translateY(-50%)}
+}
+html[data-ui="reader"] #list .card .acts button{display:inline-flex;align-items:center;gap:5px;height:27px;padding:0 8px;
+  border:0;border-radius:7px;background:transparent;color:var(--fg2);font-size:11.5px;font-weight:500;line-height:1;
+  transition:background-color var(--dur) var(--ease),color var(--dur) var(--ease)}
+html[data-ui="reader"] #list .card .acts button .ic{width:14px;height:14px}
+html[data-ui="reader"] #list .card .acts button:hover{background:color-mix(in srgb, var(--fg) 7%, transparent);color:var(--fg);border-color:transparent}
+html[data-ui="reader"] #list .card .acts button[data-act="ask"]{color:var(--accent-ink);background:var(--accent-soft)}
+html[data-ui="reader"] #list .card .acts button[data-act="ask"]:hover{background:var(--accent-soft2);color:var(--accent-ink)}
+html[data-ui="reader"] #list .card .acts button.liked,
+html[data-ui="reader"] #list .card .acts button.on{background:var(--accent-soft);color:var(--accent-ink)}
+html[data-ui="reader"] #list .card .acts button::after{display:none !important}
+html[data-ui="reader"] #list .card .acts .sec{opacity:1}
+html[data-ui="reader"] #list .card .acts .moreItem{display:none}
+html[data-ui="reader"] #list .card.more-open .acts .moreItem{display:inline-flex}
+@media (hover:none){
+  html[data-ui="reader"] #list .card .acts{position:static;display:flex;gap:2px;flex-wrap:wrap;margin-top:8px;
+    padding:0;background:transparent;border:0;box-shadow:none;opacity:1;pointer-events:auto;transform:none}
+  html[data-ui="reader"] #list .card .acts .moreItem{display:inline-flex}
+  html[data-ui="reader"] #list.compact .card .meta{display:none}
+}
+
+/* 不喜欢（可撤销） */
+html[data-ui="reader"] #list .card.dismissed{display:flex;align-items:center;max-height:46px;min-height:46px;overflow:hidden;
+  padding:0 16px;opacity:.55;border-style:dashed;box-shadow:none;background:transparent}
+html[data-ui="reader"] #list .card.dismissed > *{display:none !important}
+html[data-ui="reader"] #list .card.dismissed::after{content:attr(data-dismiss);font-size:12px;color:var(--fg3)}
+html[data-ui="reader"] #list.compact .card.dismissed{border-bottom:1px dashed var(--edge)}
+
+/* ---------- 6. 空态 / 骨架 / 错误态 ---------- */
+html[data-ui="reader"] #list > .empty.em{display:flex;flex-direction:column;align-items:center;gap:8px;text-align:center;
+  max-width:480px;margin:44px auto;padding:40px 28px 36px;grid-column:auto;
+  background:var(--card);border:1px solid var(--edge);border-radius:16px}
+html[data-ui="reader"] .empty.em > .ic{box-sizing:content-box;width:24px;height:24px;padding:13px;border-radius:12px;
+  background:var(--accent-soft);color:var(--accent-ink);stroke-width:1.5}
+html[data-ui="reader"] .empty .emTitle{font-size:17px;font-weight:600;color:var(--fg);line-height:1.35}
+html[data-ui="reader"] .empty .emDesc{font-size:12.5px;line-height:1.7;color:var(--fg2);max-width:36ch}
+html[data-ui="reader"] .empty .emAct{height:34px;padding:0 16px;margin-top:8px;border:0;border-radius:8px;
+  background:var(--accent-strong);color:#fff;font-size:12px;font-weight:600}
+html[data-ui="reader"] .empty .emAct:hover{filter:brightness(1.08);border-color:transparent;color:#fff}
+
+html[data-ui="reader"] #list > .empty.loading{display:flex;flex-direction:column;gap:12px;padding:12px 28px;max-width:none;width:100%}
+html[data-ui="reader"] .skRow{display:flex;gap:18px;padding:16px;width:100%;max-width:calc(var(--streamW) - 56px);margin:0 auto;
+  background:var(--card);border:1px solid var(--edge);border-radius:var(--r-card)}
+html[data-ui="reader"] .skThumb{flex:none;width:var(--cardThumb);aspect-ratio:16/9;border-radius:10px}
+html[data-ui="reader"] .skCol{flex:1;min-width:0;display:flex;flex-direction:column;gap:11px;padding-top:4px}
+html[data-ui="reader"] .skThumb,
+html[data-ui="reader"] .skL{background:linear-gradient(100deg, color-mix(in srgb, var(--fg) 6%, transparent) 28%,
+  color-mix(in srgb, var(--fg) 12%, transparent) 48%, color-mix(in srgb, var(--fg) 6%, transparent) 68%);
+  background-size:220% 100%;animation:skSweep 1.5s ease-in-out infinite}
+html[data-ui="reader"] .skL{height:11px;border-radius:6px}
+html[data-ui="reader"] .skL.w90{width:90%}
+html[data-ui="reader"] .skL.w70{width:70%}
+html[data-ui="reader"] .skL.w55{width:55%}
+html[data-ui="reader"] .skL.w40{width:40%}
+html[data-ui="reader"] .skCap{text-align:center;font-size:11.5px;color:var(--fg3);padding:4px 0 18px}
+@keyframes skSweep{0%{background-position:120% 0}100%{background-position:-120% 0}}
+
+/* ---------- 7. 阅读面板 ---------- */
+html[data-ui="reader"] #readerMask{display:block;position:fixed;inset:var(--topH) 0 0 0;background:rgba(0,0,0,.42);
+  opacity:0;pointer-events:none;transition:opacity var(--dur) var(--ease);z-index:105}
+html[data-ui="reader"] body.reader-open #readerMask{opacity:1;pointer-events:auto}
+html[data-ui="reader"] #readerPanel{position:fixed;top:var(--topH);right:0;bottom:0;width:min(var(--readW),100vw);
+  display:flex;flex-direction:column;background:var(--panel);border-left:1px solid var(--edge);
+  box-shadow:-24px 0 60px rgba(0,0,0,.35);z-index:110;transform:translateX(102%);visibility:hidden;
+  transition:transform 180ms var(--ease),visibility 0s linear 180ms}
+html[data-ui="reader"] body.reader-open #readerPanel{transform:none;visibility:visible;transition:transform 180ms var(--ease),visibility 0s}
+html[data-ui="reader"] .rdProgress{position:absolute;top:0;left:0;right:0;height:2px;z-index:3;pointer-events:none}
+html[data-ui="reader"] .rdProgress i{display:block;height:100%;width:0;background:var(--accent-ink);transition:width .12s linear}
+html[data-ui="reader"] .rdTop{flex:none;height:48px;display:flex;align-items:center;gap:8px;padding:0 10px 0 18px;
+  border-bottom:1px solid var(--edge);background:var(--panel)}
+html[data-ui="reader"] .rdTopMeta{flex:1;min-width:0;display:flex;align-items:center;gap:6px;font-size:11.5px;color:var(--fg3);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+html[data-ui="reader"] .rdTopActs{display:flex;align-items:center;gap:2px;flex:none}
+html[data-ui="reader"] .rdBtn{display:inline-flex;align-items:center;gap:5px;height:30px;padding:0 9px;border:0;border-radius:8px;
+  background:transparent;color:var(--fg2);font-size:11.5px;font-weight:500}
+html[data-ui="reader"] .rdBtn .ic{width:14px;height:14px}
+html[data-ui="reader"] .rdBtn:hover{background:color-mix(in srgb, var(--fg) 7%, transparent);color:var(--fg);border-color:transparent}
+html[data-ui="reader"] .rdBtn.on{background:var(--accent-soft);color:var(--accent-ink)}
+html[data-ui="reader"] .rdBtn.pri{background:var(--accent-strong);color:#fff;font-weight:600;padding:0 12px}
+html[data-ui="reader"] .rdBtn.pri:hover{filter:brightness(1.08);background:var(--accent-strong);color:#fff}
+html[data-ui="reader"] .rdIcon{display:inline-flex;align-items:center;justify-content:center;width:30px;height:30px;padding:0;
+  border:0;border-radius:8px;background:transparent;color:var(--fg2);flex:none}
+html[data-ui="reader"] .rdIcon:hover{background:color-mix(in srgb, var(--fg) 7%, transparent);color:var(--fg);border-color:transparent}
+html[data-ui="reader"] .rdScroll{flex:1;min-height:0;overflow:auto;overscroll-behavior:contain}
+html[data-ui="reader"] .rdArticle{max-width:660px;margin:0 auto;padding:26px 30px 76px}
+html[data-ui="reader"] .rdHero{position:relative;width:100%;aspect-ratio:16/8.6;border-radius:12px;overflow:hidden;
+  margin-bottom:20px;background:linear-gradient(135deg, hsl(var(--ph,220) 24% 18%), hsl(var(--ph,220) 20% 12%))}
+html[data-ui="reader"][data-theme="light"] .rdHero{background:linear-gradient(135deg, hsl(var(--ph,220) 30% 88%), hsl(var(--ph,220) 24% 94%))}
+html[data-ui="reader"] .rdHero img{width:100%;height:100%;object-fit:cover;display:block;opacity:0;transition:opacity .35s var(--ease)}
+html[data-ui="reader"] .rdHero img.ok{opacity:1}
+html[data-ui="reader"] .rdH1{margin:0 0 10px;font-size:26px;line-height:1.42;font-weight:650;color:var(--fg);letter-spacing:0}
+html[data-ui="reader"] .rdMeta{display:flex;align-items:center;flex-wrap:wrap;gap:6px;font-size:11.5px;color:var(--fg2);margin-bottom:18px}
+html[data-ui="reader"] .rdMeta .dot{width:6px;height:6px;border-radius:50%;background:var(--fg3);display:inline-block;flex:none}
+html[data-ui="reader"] .rdMeta .dot.bili{background:#fb7299}
+html[data-ui="reader"] .rdMeta .dot.tb{background:#5aa1ff}
+html[data-ui="reader"] .rdMeta .dot.xhh{background:#ffb13d}
+html[data-ui="reader"] .rdMeta .dot.live{background:#ff5f6d}
+html[data-ui="reader"][data-theme="light"] .rdMeta .dot.bili{background:#c8395f}
+html[data-ui="reader"][data-theme="light"] .rdMeta .dot.tb{background:#2c62a8}
+html[data-ui="reader"][data-theme="light"] .rdMeta .dot.xhh{background:#8a6410}
+html[data-ui="reader"] .rdWhy{display:none}
+html[data-ui="reader"] .rdBody{font-size:14.5px;line-height:1.85;color:var(--fg)}
+html[data-ui="reader"] .rdText{margin:0 0 14px;white-space:pre-wrap;word-break:break-word}
+html[data-ui="reader"] .rdText.dim{color:var(--fg2);font-size:12.5px}
+html[data-ui="reader"] .rdSub{font-size:12px;font-weight:600;color:var(--fg2);margin:24px 0 8px}
+html[data-ui="reader"] .rdFloor{border-top:1px solid var(--edge);padding:12px 0}
+html[data-ui="reader"] .rdHead{display:flex;align-items:center;gap:6px;margin-bottom:4px}
+html[data-ui="reader"] .rdHead b{font-size:12px;color:var(--fg);font-weight:600}
+html[data-ui="reader"] .rdLz{font-style:normal;font-size:10px;color:var(--fg3);border:1px solid var(--edge);border-radius:4px;padding:0 4px}
+html[data-ui="reader"] .rdFloor .rdText{font-size:13px;line-height:1.75;margin:0}
+html[data-ui="reader"] .rdImg{display:block;max-width:100%;border-radius:10px;margin:8px 0}
+html[data-ui="reader"] .rdFoot{display:flex;align-items:center;gap:12px;margin-top:28px;padding-top:18px;border-top:1px solid var(--edge)}
+html[data-ui="reader"] .rdOpenBig{display:inline-flex;align-items:center;gap:6px;height:36px;padding:0 15px;border-radius:8px;
+  border:0;background:var(--accent-strong);color:#fff;font-size:12px;font-weight:600}
+html[data-ui="reader"] .rdOpenBig:hover{filter:brightness(1.08);border-color:transparent}
+html[data-ui="reader"] .rdFootHint{font-size:11px;color:var(--fg3)}
+html[data-ui="reader"] .rdSk{height:12px;border-radius:6px;background:color-mix(in srgb, var(--fg) 8%, transparent);margin:0 0 10px;animation:skPulse 1.4s ease-in-out infinite}
+html[data-ui="reader"] .rdSk.w70{width:70%}
+html[data-ui="reader"] .rdSk.w90{width:90%}
+@keyframes skPulse{0%,100%{opacity:.45}50%{opacity:.9}}
+
+/* ---------- 8. 专注模式 ---------- */
+html[data-ui="reader"] body.focus-mode #topbar,
+html[data-ui="reader"] body.focus-mode #railLeft,
+html[data-ui="reader"] body.focus-mode #feedHead{display:none}
+html[data-ui="reader"] body.focus-mode #shell{grid-template-columns:minmax(0,1fr)}
+html[data-ui="reader"] body.focus-mode .side.right,
+html[data-ui="reader"] body.focus-mode #readerPanel{top:0}
+html[data-ui="reader"] body.focus-mode #readerMask{inset:0}
+html[data-ui="reader"] #focusExit{display:none;position:fixed;top:10px;right:14px;z-index:120;align-items:center;gap:6px;
+  height:30px;padding:0 10px;border:1px solid var(--edge2);border-radius:8px;background:var(--panel);color:var(--fg2);
+  font-size:11.5px;box-shadow:0 6px 18px rgba(0,0,0,.25)}
+html[data-ui="reader"] #focusExit:hover{color:var(--fg)}
+html[data-ui="reader"] #focusExit kbd{font:inherit;font-size:10px;color:var(--fg3);background:var(--card);border-radius:4px;padding:1px 5px}
+html[data-ui="reader"] body.focus-mode #focusExit{display:inline-flex}
+
+/* ---------- 9. 快捷键帮助 / 可撤销提示 ---------- */
+html[data-ui="reader"] #kbdHelp{display:flex;position:fixed;inset:0;z-index:130;align-items:center;justify-content:center;
+  background:rgba(0,0,0,.45);padding:20px}
+html[data-ui="reader"] #kbdHelp[hidden]{display:none}
+html[data-ui="reader"] .kbBox{width:min(470px,100%);background:var(--panel);border:1px solid var(--edge2);border-radius:14px;
+  padding:16px 18px 14px;box-shadow:var(--shadow-lg)}
+html[data-ui="reader"] .kbHead{display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;font-size:14px;font-weight:600}
+html[data-ui="reader"] .kbGrid{display:grid;grid-template-columns:auto 1fr;gap:9px 16px;align-items:center;font-size:12px;color:var(--fg2)}
+html[data-ui="reader"] .kbGrid span{display:flex;align-items:center;gap:4px;flex-wrap:wrap}
+html[data-ui="reader"] .kbGrid em{font-style:normal}
+html[data-ui="reader"] kbd{display:inline-flex;align-items:center;justify-content:center;min-width:20px;height:20px;padding:0 6px;
+  border-radius:5px;background:var(--card);border:1px solid var(--edge);color:var(--fg);font:inherit;font-size:10.5px;font-weight:600}
+html[data-ui="reader"] .toast.undo{display:flex;align-items:center;gap:12px;padding:9px 10px 9px 14px;border:1px solid var(--edge2);
+  background:var(--panel);border-radius:10px;box-shadow:0 12px 30px rgba(0,0,0,.4);font-size:12px}
+html[data-ui="reader"] .toast.undo button{border:0;background:transparent;color:var(--accent-ink);font-size:12px;font-weight:600;
+  padding:3px 8px;border-radius:6px}
+html[data-ui="reader"] .toast.undo button:hover{background:var(--accent-soft)}
+
+/* ---------- 10. 设置页（保持轻量一致） ---------- */
+html[data-ui="reader"] #viewSettings{background:transparent}
+html[data-ui="reader"] .paneHead{height:auto;padding:22px 28px 6px;background:transparent;border:0;font-size:21px;font-weight:600}
+html[data-ui="reader"] #svDetail{padding:10px 28px 60px}
+html[data-ui="reader"] .svPanel.on{width:100%;min-width:0;max-width:880px;margin:0 auto;padding:22px 24px 24px;
+  background:var(--card);border:1px solid var(--edge);border-radius:14px}
+html[data-ui="reader"] .svPanel.on > h3{font-size:16px;font-weight:600;margin:0 0 16px}
+html[data-ui="reader"] .fld input[type=text],
+html[data-ui="reader"] .fld textarea,
+html[data-ui="reader"] .fld select{border-radius:8px}
+html[data-ui="reader"] .seg{border-radius:8px}
+
+/* ---------- 11. 窄屏（≤860px） ---------- */
+@media (max-width:860px){
+  html[data-ui="reader"] #topbar{gap:6px;padding:0 8px 0 4px}
+  html[data-ui="reader"] #viewSwitch,
+  html[data-ui="reader"] #btnFocus,
+  html[data-ui="reader"] #topAvatars,
+  html[data-ui="reader"] #sortSel,
+  html[data-ui="reader"] #modeSel,
+  html[data-ui="reader"] #btnRefresh,
+  html[data-ui="reader"] #btnClearPool,
+  html[data-ui="reader"] #topLeft .logo .ltxt{display:none}
+  html[data-ui="reader"] #shell{grid-template-columns:minmax(0,1fr)}
+  html[data-ui="reader"] .side.left{position:fixed;top:var(--topH);bottom:0;left:0;width:min(300px,84vw);z-index:92;display:none;
+    overflow:auto;box-shadow:20px 0 60px rgba(0,0,0,.4)}
+  html[data-ui="reader"] body.drawer .side.left{display:flex}
+  html[data-ui="reader"] #btnRailToggle{display:none}
+  html[data-ui="reader"] .side.right{position:fixed;inset:0;z-index:93;display:none;width:auto;max-width:none;
+    transform:none;visibility:visible;border-left:0;box-shadow:none}
+  html[data-ui="reader"] body.chatOpen .side.right,
+  html[data-ui="reader"] body.ai-open .side.right{display:flex}
+  html[data-ui="reader"] #feedHead{padding:18px 16px 6px}
+  html[data-ui="reader"] .fhTitle{font-size:21px}
+  html[data-ui="reader"] #list{padding:10px 16px 64px;gap:10px}
+  html[data-ui="reader"] #list .card{padding:14px;grid-template-columns:124px minmax(0,1fr);column-gap:14px;gap:4px 14px}
+  html[data-ui="reader"] #list .card.hero h3{font-size:19px;padding:15px 16px 0}
+  html[data-ui="reader"] #list .card.hero .meta,
+  html[data-ui="reader"] #list .card.hero .desc{padding-left:16px;padding-right:16px}
+  html[data-ui="reader"] #list.dual,
+  html[data-ui="reader"] #list.big{grid-template-columns:1fr;padding:10px 16px 64px;gap:12px}
+  html[data-ui="reader"] #list.compact{padding:8px 16px 64px}
+  html[data-ui="reader"] #list.compact .card{padding:10px 12px}
+  html[data-ui="reader"] #list.compact .card .meta{max-width:22ch}
+  html[data-ui="reader"] #listTabs{padding:10px 16px 0}
+  html[data-ui="reader"] #list > .empty.loading{padding:10px 16px}
+  html[data-ui="reader"] .skRow{padding:14px;gap:14px}
+  html[data-ui="reader"] .skThumb{width:124px}
+  html[data-ui="reader"] #readerPanel{top:0;width:100vw}
+  html[data-ui="reader"] #readerMask{inset:0}
+  html[data-ui="reader"] .rdTop{padding:0 8px 0 12px}
+  html[data-ui="reader"] .rdTopActs .rdBtn span{display:none}
+  html[data-ui="reader"] .rdArticle{padding:20px 18px 64px}
+  html[data-ui="reader"] .rdH1{font-size:22px}
+  html[data-ui="reader"] .paneHead{padding:18px 16px 6px}
+  html[data-ui="reader"] #svDetail{padding:8px 16px 50px}
+  html[data-ui="reader"] .svPanel.on{padding:18px 16px 20px}
+}
+@media (max-width:1100px) and (min-width:861px){
+  html[data-ui="reader"] #list.dual{grid-template-columns:1fr}
+  html[data-ui="reader"] #list.big{grid-template-columns:repeat(2,minmax(0,1fr))}
+}
+
+@media (prefers-reduced-motion:reduce){
+  html[data-ui="reader"] *{transition:none !important;animation:none !important;scroll-behavior:auto !important}
+}

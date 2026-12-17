@@ -650,10 +650,12 @@ def install_bookmarks(win, api, top=0, store=None, on_height=None, bg_getter=Non
         "hover_arrow": None,
         "start": 0,           # 展开态当前页从第几项开始(超过一页时翻页用)
     }
-    item_font = Font("Microsoft YaHei", 8.5 * scale)
-    badge_font = Font("Microsoft YaHei", 7.0 * scale, FontStyle.Bold)
-    close_font = Font("Microsoft YaHei", 8.0 * scale)
-    arrow_font = Font("Microsoft YaHei", 10.0 * scale)
+    # ★ 点值不乘 scale(GDI+ 按 DPI 自己换算): 旧版 8.5*scale 在 150% 下是 12.75pt 再被
+    #   DPI 放大一次, 收藏栏文字比地址栏大一圈; 字体也统一成 Segoe UI 与导航栏一致。
+    item_font = Font("Segoe UI", 9.0)
+    badge_font = Font("Segoe UI", 7.0, FontStyle.Bold)
+    close_font = Font("Segoe UI", 9.0)
+    arrow_font = Font("Segoe UI", 9.0)
 
     FLAGS_L = (WinForms.TextFormatFlags.Left |
                WinForms.TextFormatFlags.VerticalCenter |

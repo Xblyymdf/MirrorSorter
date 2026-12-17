@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="zh-CN" data-theme="dark">
+<html lang="zh-CN" data-theme="dark" data-ui="reader" data-srcacc="0">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
@@ -15,7 +15,11 @@
   图标：本文件内的内联 sprite（16px 网格 / 1.5 描边 / currentColor），不用 emoji、不引外部图标库
 -->
 <link rel="icon" type="image/x-icon" href="/favicon.ico">
+<link rel="preload" href="/fonts/Saira.ttf" as="font" type="font/ttf" crossorigin>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/reader.css">
+<!-- v0.4.60 终末地风格重置：纸 / 墨 / 一支信号色，切角只给可按的东西；只追加，不改经典三栏的骨架 -->
+<link rel="stylesheet" href="/endfield.css">
 </head>
 <body>
 
@@ -50,36 +54,48 @@
   <symbol id="i-filter" viewBox="0 0 16 16"><path d="M2.5 3.5h11l-4.2 4.8v4.3l-2.6 1.4V8.3z"/></symbol>
   <symbol id="i-bulb" viewBox="0 0 16 16"><path d="M8 2.2A3.9 3.9 0 0 0 5.8 9.2v1.6h4.4V9.2A3.9 3.9 0 0 0 8 2.2z"/><path d="M6.4 12.9h3.2"/></symbol>
   <symbol id="i-inbox" viewBox="0 0 16 16"><path d="M2.4 9.2 4.2 3.4h7.6l1.8 5.8v2.6H2.4z"/><path d="M2.4 9.2h3.2l.7 1.5h3.4l.7-1.5h3.2"/></symbol>
+  <symbol id="i-sidebar" viewBox="0 0 16 16"><rect x="2.2" y="2.8" width="11.6" height="10.4" rx="2"/><path d="M6.2 2.8v10.4"/></symbol>
+  <symbol id="i-more" viewBox="0 0 16 16"><circle cx="3.6" cy="8" r=".95" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r=".95" fill="currentColor" stroke="none"/><circle cx="12.4" cy="8" r=".95" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-kebab" viewBox="0 0 16 16"><circle cx="8" cy="3.8" r="1.15" fill="currentColor" stroke="none"/><circle cx="8" cy="8" r="1.15" fill="currentColor" stroke="none"/><circle cx="8" cy="12.2" r="1.15" fill="currentColor" stroke="none"/></symbol>
+  <symbol id="i-book" viewBox="0 0 16 16"><path d="M2.8 3.2h3.5c.9 0 1.7.7 1.7 1.7v8.2c0-.8-.7-1.4-1.5-1.4H2.8z"/><path d="M13.2 3.2H9.7c-.9 0-1.7.7-1.7 1.7v8.2c0-.8.7-1.4 1.5-1.4h3.7z"/></symbol>
+  <symbol id="i-expand" viewBox="0 0 16 16"><path d="M6.2 2.6H2.6v3.6M9.8 2.6h3.6v3.6M6.2 13.4H2.6V9.8M9.8 13.4h3.6V9.8"/></symbol>
+  <symbol id="i-minimize" viewBox="0 0 16 16"><path d="M2.6 6.2h3.6V2.6M13.4 6.2H9.8V2.6M2.6 9.8h3.6v3.6M13.4 9.8H9.8v3.6"/></symbol>
 </defs></svg>
 
 <!-- ============ 顶栏（一条）============ -->
 <header id="topbar">
   <div id="topLeft">
-    <button id="btnDrawer" class="iconBtn onlyNarrow" aria-label="打开导航" title="打开导航"><svg class="ic"><use href="#i-menu"/></svg></button>
     <button id="toggleLeft" class="iconBtn" aria-label="收起左栏" title="收起左栏"><svg class="ic"><use href="#i-chevron-left"/></svg></button>
     <button id="btnBack" class="backBtn" aria-label="返回" style="display:none"><svg class="ic"><use href="#i-arrow-left"/></svg>返回</button>
-    <span class="logo" title="洞鉴虚明 · 采集 / 分拣 / 推送">
+    <span class="logo" title="洞鉴虚明 │ 采集 / 分拣 / 推送">
       <!-- 作者本人的 logo（与旧版 desktop/web/index.html 的 .logo-mark 同一份），不自绘替换 -->
       <svg class="logo-mark" viewBox="0 0 32 32" aria-hidden="true"><g fill="currentColor">
         <circle cx="7" cy="6.5" r="2.3"/><circle cx="16" cy="4.5" r="2.3"/><circle cx="25" cy="6.5" r="2.3"/>
       </g><path d="M5 13h22l-8 8v7l-6 2.5v-9.5L5 13z" fill="currentColor"/></svg>
-      <span class="ltxt">Mirror·Sorter</span>
+      <span class="ltxt"><em>Mirror Sorter</em><b>洞鉴虚明</b></span>
     </span>
+    <!-- 阅读优先：视图切换（舒适 = 单栏/双栏，紧凑 = 纯标题列表，画廊 = 大图） -->
+    <div id="viewSwitch" role="tablist" aria-label="阅读模式">
+      <button type="button" data-layout="single" title="舒适：图文阅读流（单栏 / 双栏）">舒适</button>
+      <button type="button" data-layout="compact" title="紧凑：纯标题列表，适合快速扫读">紧凑</button>
+      <button type="button" data-layout="big" title="画廊：大图浏览">画廊</button>
+    </div>
   </div>
 
   <!-- 搜索常驻顶栏正中：左右两组等宽增长，它才是真正的视觉中心 -->
   <div id="topSearch">
     <svg class="ic"><use href="#i-search"/></svg>
     <input id="searchInput" placeholder="搜标题 / 作者 / 简介 / BV号…">
+    <button id="btnSearchAi" type="button" title="让 AI 按你的话筛选（Ctrl+Enter）" aria-label="AI 筛选"><svg class="ic"><use href="#i-spark"/></svg></button>
     <button id="btnSearch" class="searchBtn" type="button" title="搜索（Enter）" aria-label="搜索">搜索</button>
   </div>
 
   <div id="topRightWrap">
     <!-- 三平台登录头像：和旧版一样挂在搜索框右侧，未登录的那枚不显示 -->
     <div id="topAvatars" hidden>
-      <button class="tava bili" id="topAvaBiliBox" title="B站 · 点击进入账号设置" hidden><span class="ava" id="topAvaBili">B</span></button>
-      <button class="tava tb" id="topAvaTbBox" title="贴吧 · 点击进入账号设置" hidden><span class="ava" id="topAvaTb">贴</span></button>
-      <button class="tava xhh" id="topAvaXhhBox" title="小黑盒 · 点击进入账号设置" hidden><span class="ava" id="topAvaXhh">盒</span></button>
+      <button class="tava bili" id="topAvaBiliBox" title="B站 │ 点击进入账号设置" hidden><span class="ava" id="topAvaBili">B</span></button>
+      <button class="tava tb" id="topAvaTbBox" title="贴吧 │ 点击进入账号设置" hidden><span class="ava" id="topAvaTb">贴</span></button>
+      <button class="tava xhh" id="topAvaXhhBox" title="小黑盒 │ 点击进入账号设置" hidden><span class="ava" id="topAvaXhh">盒</span></button>
     </div>
     <div id="listTools">
       <select id="sortSel" title="排序">
@@ -94,6 +110,8 @@
         <option>严格</option><option>标准</option><option>宽松</option><option>严肃</option>
       </select>
       <button id="btnRefresh" class="tb" title="刷新当前视图（信息流会轮换来源抓新内容）"><svg class="ic"><use href="#i-refresh"/></svg>刷新</button>
+      <button id="btnFocus" class="iconBtn" aria-label="专注模式" title="专注模式 (F)"><svg class="ic"><use href="#i-expand"/></svg></button>
+      <button id="btnAiDrawer" class="aiBtn" type="button" title="AI 副驾 (Ctrl+K)" aria-label="打开 AI 副驾"><svg class="ic"><use href="#i-spark"/></svg><span>AI</span><kbd>Ctrl K</kbd></button>
       <button id="toggleRight" class="iconBtn" aria-label="收起右栏" title="收起右栏"><svg class="ic"><use href="#i-chevron-right"/></svg></button>
     </div>
   </div>
@@ -102,9 +120,20 @@
 <!-- ============ 三栏 ============ -->
 <div id="shell">
   <aside class="side left" id="railLeft">
-    <!-- 设置入口：原来挤在左下角头像旁的那个小齿轮，现在独占最上面一行，并写明「设置」 -->
+    <!-- v0.4.65: 设置 / 检测更新固定在侧栏最上面 -->
     <button id="btnSettings" class="nav setEntry" title="设置" aria-label="设置"><svg class="ic"><use href="#i-sliders"/></svg>设置</button>
     <button id="btnCheckUpdate" class="nav setEntry" title="从 GitHub Releases 检测新版本" aria-label="检测更新" hidden><svg class="ic"><use href="#i-download"/></svg>检测更新</button>
+
+    <!-- 信息流是导航第一项：窄图标轨和展开侧栏都从这里开始 -->
+    <div class="railSec railPrimary">
+      <div class="railCap" data-en="NAV">导航</div>
+      <button class="nav on" data-nav="feed"><svg class="ic"><use href="#i-list"/></svg>信息流</button>
+      <button class="nav" data-nav="live"><svg class="ic"><use href="#i-play"/></svg>直播</button>
+      <button class="nav" data-nav="history"><svg class="ic"><use href="#i-clock"/></svg>历史</button>
+      <button class="nav" data-nav="saved"><svg class="ic"><use href="#i-star"/></svg>收藏</button>
+      <button class="nav" data-nav="msg"><svg class="ic"><use href="#i-bell"/></svg>消息<span class="badge" id="navMsgBadge"></span></button>
+      <button class="nav" data-nav="chat"><svg class="ic"><use href="#i-spark"/></svg>AI 聊天</button>
+    </div>
 
     <!-- 原来这里是搜索入口，搜索搬去顶栏正中后，这块放今日状态卡 -->
     <div class="railTop">
@@ -118,23 +147,13 @@
           <div class="scRow"><span class="lbl">规则剔除</span><b id="stFiltered">—</b></div>
           <div class="scRow"><span class="lbl">AI 调用</span><b id="stCalls">—</b></div>
           <div class="scRow"><span class="lbl">AI 成本</span><b id="stCost">—</b></div>
-          <button id="metaWarn" type="button" hidden title="去配置 AI（不配也能用，只是按热度排序）">AI 未配置 · 按热度排序</button>
+          <button id="metaWarn" type="button" hidden title="去配置 AI（不配也能用，只是按热度排序）">AI 未配置 │ 按热度排序</button>
         </div>
       </div>
     </div>
 
-    <div class="railSec">
-      <div class="railCap">导航</div>
-      <button class="nav on" data-nav="feed"><svg class="ic"><use href="#i-list"/></svg>信息流</button>
-      <button class="nav" data-nav="live"><svg class="ic"><use href="#i-play"/></svg>直播</button>
-      <button class="nav" data-nav="history"><svg class="ic"><use href="#i-clock"/></svg>历史</button>
-      <button class="nav" data-nav="saved"><svg class="ic"><use href="#i-star"/></svg>收藏</button>
-      <button class="nav" data-nav="msg"><svg class="ic"><use href="#i-bell"/></svg>消息<span class="badge" id="navMsgBadge"></span></button>
-      <button class="nav" data-nav="chat"><svg class="ic"><use href="#i-spark"/></svg>AI 聊天</button>
-    </div>
-
     <div class="railSec grow">
-      <div class="railCap">内容源 <em>点一下只看该平台</em></div>
+      <div class="railCap" data-en="SOURCES">内容源 <em>点一下只看该平台</em></div>
       <!-- 每栏下方带一条混排占比滑条(v0.3.1.52): 与设置→筛选里的平台权重是同一份数据 -->
       <div class="srcItem">
         <button class="nav src" data-src="B站"><i class="mark bili">B</i>B站<em class="st" data-st="B站">—</em></button>
@@ -155,7 +174,7 @@
     </div>
 
     <div class="railFoot">
-      <button id="btnMe" class="me" title="个人 · 账号与 AI">
+      <button id="btnMe" class="me" title="个人 │ 账号与 AI">
         <span class="ava" id="meAva">?</span>
         <span class="nm" id="meName">…</span>
       </button>
@@ -163,7 +182,7 @@
 
     <!-- 进设置时：这块顶替上面全部内容（只有一条侧栏） -->
     <nav id="railSettingsNav">
-      <div class="svHead">设置</div>
+      <div class="svHead" data-en="SETTINGS">设置</div>
       <div class="railSec grow">
         <button class="svItem on" data-sec="general"><svg class="ic"><use href="#i-sliders"/></svg>常规</button>
         <button class="svItem" data-sec="look"><svg class="ic"><use href="#i-bulb"/></svg>外观</button>
@@ -176,7 +195,7 @@
         <button class="svItem" data-sec="data"><svg class="ic"><use href="#i-trash"/></svg>数据</button>
         <button class="svItem" data-sec="disclaimer"><svg class="ic"><use href="#i-inbox"/></svg>免责声明</button>
       </div>
-      <div class="svVer">洞鉴虚明 v0.4.55dsk</div>
+      <div class="svVer">洞鉴虚明 v0.5.0dsk</div>
     </nav>
   </aside>
 
@@ -184,15 +203,30 @@
 
   <!-- ============ 中间：内容展示区 ============ -->
   <main id="center">
+    <!-- v0.4.69 互动背景：跟鼠标起伏的硬盘阵列波浪（RhineLabUI 式档案匣），画在内容下面 -->
+    <canvas id="bgField" aria-hidden="true"></canvas>
+    <!-- 信息流状态条（阅读优先）：日期 + 收录/已读统计。大标题与日号已撤掉，把高度让给内容。 -->
+    <header id="feedHead" hidden>
+      <div class="fhTop">
+        <span class="fhKicker" id="fhKicker"></span>
+        <span class="fhRule"></span>
+        <span class="fhCount" id="fhCount"></span>
+      </div>
+    </header>
+    <!-- 收藏视图的「收藏 / 稍后读」切换（仅阅读优先） -->
+    <div id="listTabs" hidden>
+      <button type="button" data-kind="fav" class="on"><svg class="ic"><use href="#i-star"/></svg>收藏</button>
+      <button type="button" data-kind="later"><svg class="ic"><use href="#i-clock"/></svg>稍后读</button>
+    </div>
     <!-- 视图 A：列表 -->
     <div id="list"></div>
 
     <!-- 视图 B：设置详情（导航在左栏，这里只有详情） -->
     <div id="viewSettings" class="viewPane">
-      <div class="paneHead"><span id="svTitle">常规</span></div>
+      <div class="paneHead" data-en="SETTINGS"><span id="svTitle">常规</span></div>
       <div id="svDetail">
         <section class="svPanel on" data-sec="general">
-          <h3>常规</h3>
+          <h3 data-en="GENERAL">常规</h3>
           <div class="fld"><span class="lbl">偏好备注（告诉 AI 你爱看什么）</span>
             <textarea id="prefsNote" rows="6"></textarea></div>
           <div class="fld"><span class="lbl">厌恶备注（告诉 AI 你烦什么，机器也同步屏蔽）</span>
@@ -231,7 +265,13 @@
         </section>
 
         <section class="svPanel" data-sec="look">
-          <h3>外观</h3>
+          <h3 data-en="APPEARANCE">外观</h3>
+          <div class="fld"><span class="lbl">界面布局（阅读优先 = 图标轨 + 无边框阅读流 + AI 抽屉；经典三栏 = 原工作台）</span>
+            <div class="row" id="uiModeRow">
+              <button class="seg" data-ui="reader">阅读优先</button>
+              <button class="seg" data-ui="classic">经典三栏</button>
+            </div>
+            <p class="tip">切换即时生效，两种布局共用同一份数据与设置，随时可以切回。</p></div>
           <div class="fld"><span class="lbl">界面模式</span>
             <div class="row" id="themeRow">
               <button class="seg" data-theme="dark">黑夜</button>
@@ -239,24 +279,31 @@
             </div></div>
           <div class="fld"><span class="lbl">强调色</span><div class="row" id="accentRow"></div>
             <div class="row" style="margin-top:6px">
-              <input id="accentCustom" type="color" value="#fb7299" title="自定义强调色">
+              <input id="accentCustom" type="color" value="#FFFA00" title="自定义强调色">
               <button id="accentCustomApply" class="mini">用这个颜色</button>
               <span class="lbl">调色盘里没有的颜色用这个</span>
             </div></div>
           <div class="fld"><span class="lbl">背景颜色</span><div class="row" id="bgRow"></div>
             <div class="row" style="margin-top:6px">
-              <input id="bgColor" type="color" value="#f2f4f9" title="自定义背景颜色">
+              <input id="bgColor" type="color" value="#f4f4f2" title="自定义背景颜色">
               <button id="bgColorApply" class="mini">用这个颜色</button>
               <button id="bgReset" class="mini alt">恢复默认</button>
             </div></div>
           <div class="fld"><span class="lbl">颜色深度（1 = 白天深度，10 = 黑夜深度；不调就跟随界面模式）</span>
             <div class="row"><input id="bgDepth" type="range" min="1" max="10" step="0.5" style="flex:1">
               <span class="lbl" id="bgDepthVal">跟随模式</span></div></div>
-          <div class="fld"><span class="lbl">信息流显示</span>
+          <div class="fld"><span class="lbl">背景透明度（信息流底下的水晶硬盘阵列背景；0 = 完全隐藏）</span>
+            <div class="row"><input id="bgOpacity" type="range" min="0" max="100" step="5" style="flex:1">
+              <span class="lbl" id="bgOpacityVal">10%</span></div></div>
+          <div class="fld"><span class="lbl">背景起伏度（波浪的起伏幅度；默认 100%，100% = 最大）</span>
+            <div class="row"><input id="bgWave" type="range" min="0" max="100" step="5" style="flex:1">
+              <span class="lbl" id="bgWaveVal">100%</span></div></div>
+          <div class="fld"><span class="lbl">信息流显示（阅读优先下的三种阅读模式：舒适 = 单栏/双栏，紧凑 = 纯标题列表，画廊 = 大图）</span>
             <div class="row" id="layoutRow">
               <button class="seg" data-layout="single">单栏</button>
               <button class="seg" data-layout="dual">双栏</button>
-              <button class="seg" data-layout="big">大图</button>
+              <button class="seg" data-layout="compact">紧凑</button>
+              <button class="seg" data-layout="big">画廊</button>
             </div></div>
           <div class="fld"><span class="lbl">封面大小</span>
             <div class="row" id="coverRow">
@@ -287,7 +334,7 @@
         </section>
 
         <section class="svPanel" data-sec="bili">
-          <h3>B站增强</h3>
+          <h3 data-en="BILIBILI">B站增强</h3>
           <p class="tip">作用于内置浏览器里打开的 B站标签页。切换后对新打开的标签页生效；已打开的页面刷新后生效。</p>
           <div class="mGroup">
             <label class="lbl">AI 超分（Anime4K/ACNet 实时超分，档位越高越清晰、越吃显卡）</label>
@@ -313,7 +360,7 @@
         </section>
 
         <section class="svPanel" data-sec="sources">
-          <h3>平台账号</h3>
+          <h3 data-en="ACCOUNTS">平台账号</h3>
           <p class="tip">登录只用于本机采集更稳，凭证只保存在本机。</p>
           <div class="srcRow"><b>B站</b><span class="ava sm" id="avaBili"></span><span id="accBiliState" class="lbl"></span>
             <button id="accSync" class="alt">同步账号数据</button>
@@ -345,7 +392,7 @@
         </section>
 
         <section class="svPanel" data-sec="ai">
-          <h3>AI 配置</h3>
+          <h3 data-en="AI CONFIG">AI 配置</h3>
           <div class="fld"><span class="lbl">AI 功能总开关</span>
             <div class="row"><button id="aiToggle" style="flex:1">开启 AI 功能</button>
               <span id="aiState" class="lbl" style="margin:0"></span></div></div>
@@ -372,7 +419,7 @@
 
 
         <section class="svPanel" data-sec="filter">
-          <h3>机器筛选</h3>
+          <h3 data-en="FILTERS">机器筛选</h3>
           <p class="tip">纯程序规则，先于 AI 执行，不消耗 AI 成本。执行顺序：机器筛选（规则剔除）→ AI 评分 → 展示。</p>
           <div class="segRow" id="mTabs">
             <button class="seg on" data-m="general">通用</button>
@@ -517,7 +564,7 @@
         </section>
 
         <section class="svPanel" data-sec="text">
-          <h3>文本分析</h3>
+          <h3 data-en="TEXT ANALYSIS">文本分析</h3>
           <p class="tip">本地语义模型判断「这条内容说了什么」——辱骂、阴阳怪气、引战、低质、标题党、明显错误、恶心人、反社会、刷屏广告；「反社会」「崇洋媚外」默认关闭。纯本地运行，不联网、不消耗 AI 额度，也不看发送者是谁。</p>
           <div class="mGroup">
             <label class="mCheck"><input type="checkbox" id="ftOn"><span><b>智能文本分析总开关</b></span></label>
@@ -569,7 +616,7 @@
         </section>
 
         <section class="svPanel" data-sec="lists">
-          <h3>黑白名单</h3>
+          <h3 data-en="BLOCKLIST">黑白名单</h3>
           <div class="fld"><span class="lbl">关键词（命中即过滤）</span>
             <div class="row"><input id="kwInput" style="flex:1" placeholder="引战、广告…"><button id="kwAdd" class="mini"><svg class="ic"><use href="#i-plus"/></svg></button></div>
             <div class="chips" id="kwList"></div></div>
@@ -579,7 +626,7 @@
         </section>
 
         <section class="svPanel" data-sec="data">
-          <h3>数据</h3>
+          <h3 data-en="DATA">数据</h3>
           <p class="tip">这里清的是你自己的记录；「清空信息池」（信息流顶栏）清的是已收录的内容池，两者互不影响。</p>
           <div class="mGroup">
             <label class="lbl">导出（生成配置文本，复制或下载保存）</label>
@@ -607,23 +654,23 @@
         </section>
 
         <section class="svPanel" data-sec="disclaimer">
-          <h3>免责声明</h3>
+          <h3 data-en="DISCLAIMER">免责声明</h3>
           <div id="disclaimerBody" class="disc"></div>
           <button id="btnDisclaimer">我已阅读并同意</button>
-          <p class="tip" style="margin-top:14px">洞鉴虚明 v0.4.55dsk · 数据只存本机</p>
+          <p class="tip" style="margin-top:14px">洞鉴虚明 v0.5.0dsk │ 数据只存本机</p>
         </section>
       </div>
     </div>
 
     <!-- 视图 C：消息 -->
     <div id="viewMsg" class="viewPane">
-      <div class="paneHead"><span>消息</span></div>
+      <div class="paneHead" data-en="MESSAGES"><span>消息</span></div>
       <div id="msgBody">加载中…</div>
     </div>
 
     <!-- 视图 D：直播（v0.3.1.51）：关注的人正在直播 + 热门推荐，点卡片进直播间（桌面壳会开成可缩放窗口） -->
     <div id="viewLive" class="viewPane">
-      <div class="paneHead"><span>直播</span><em id="liveMeta" class="liveMeta"></em>
+      <div class="paneHead" data-en="LIVE"><span>直播</span><em id="liveMeta" class="liveMeta"></em>
         <button id="btnLiveRefresh" class="alt" title="重新拉取直播列表">刷新</button></div>
       <div id="liveBody">加载中…</div>
     </div>
@@ -639,7 +686,7 @@
       <button id="clearChat" class="iconBtn" aria-label="清空当前对话" title="清空当前对话"><svg class="ic"><use href="#i-trash"/></svg></button>
     </div>
     <div id="ctxBar"><svg class="ic"><use href="#i-spark"/></svg><span class="t" id="ctxTitle"></span><button id="ctxClear" class="iconBtn" aria-label="清除上下文" title="清除上下文"><svg class="ic"><use href="#i-x"/></svg></button></div>
-    <div id="msgs"><div class="msg ai">告诉 AI 你想看什么样的信息</div></div>
+    <div id="msgs"><div class="chatWelcome"><div class="cwIcon"><svg class="ic"><use href="#i-spark"/></svg></div><b>要挑什么？</b><span>直接说想看什么，也可以让我改设置、总结信息流。</span><div class="cwChips"><button type="button" data-chat-say="今天有什么值得看的">今天值得看的</button><button type="button" data-chat-say="帮我换个口味">换个口味</button><button type="button" data-chat-say="把信息流改成双栏">改成双栏</button></div></div></div>
     <div class="convList" id="convList"></div>
     <div class="chatrow">
       <select id="chatEffort" class="effSel" title="思考强度：同时管聊天作答和改设置（关 = 不看思维链，直接回答）">
@@ -648,11 +695,30 @@
         <option value="mid">思考中</option>
         <option value="high">思考高</option>
       </select>
-      <input id="chatInput" placeholder="问点什么，或说「换成双栏」">
+      <input id="chatInput" placeholder="说你想看的，或让它改设置…">
       <button id="chatStop" hidden aria-label="停止生成" title="停止生成"><svg class="ic"><use href="#i-x"/></svg></button>
       <button id="chatSend" aria-label="发送" title="发送"><svg class="ic"><use href="#i-send"/></svg></button>
     </div>
   </aside>
+</div>
+
+<button type="button" id="focusExit" title="退出专注模式 (Esc)"><svg class="ic"><use href="#i-minimize"/></svg><span>退出专注</span><kbd>Esc</kbd></button>
+<div id="kbdHelp" hidden>
+  <div class="kbBox" role="dialog" aria-label="键盘快捷键">
+    <div class="kbHead"><b>键盘流</b><button type="button" id="kbdClose" class="rdIcon" aria-label="关闭"><svg class="ic"><use href="#i-x"/></svg></button></div>
+    <div class="kbGrid">
+      <span><kbd>J</kbd><kbd>K</kbd></span><em>下一条 / 上一条</em>
+      <span><kbd>O</kbd> / <kbd>Enter</kbd></span><em>打开原文</em>
+      <span><kbd>S</kbd></span><em>收藏 / 取消收藏</em>
+      <span><kbd>X</kbd></span><em>不感兴趣（可撤销）</em>
+      <span><kbd>/</kbd></span><em>搜索，或直接说想看的</em>
+      <span><kbd>G</kbd> 然后 <kbd>F</kbd><kbd>H</kbd><kbd>S</kbd><kbd>L</kbd><kbd>M</kbd></span><em>信息流 / 历史 / 收藏 / 直播 / 消息</em>
+      <span><kbd>F</kbd></span><em>专注模式</em>
+      <span><kbd>Ctrl</kbd>+<kbd>K</kbd></span><em>AI 副驾</em>
+      <span><kbd>Ctrl</kbd>+<kbd>B</kbd></span><em>展开 / 收起侧栏</em>
+      <span><kbd>Esc</kbd></span><em>关闭 / 退出</em>
+    </div>
+  </div>
 </div>
 
 <!-- 弹窗（只留给站内播放这类天生该浮起来的东西） -->
@@ -660,11 +726,11 @@
 <div id="scrim"></div>
 
 <nav id="tabbar">
-  <button data-v="feed" class="on"><svg class="ic"><use href="#i-list"/></svg>首页</button>
-  <button data-v="live"><svg class="ic"><use href="#i-play"/></svg>直播</button>
-  <button data-v="panel"><svg class="ic"><use href="#i-clock"/></svg>记录</button>
-  <button data-v="chat"><svg class="ic"><use href="#i-spark"/></svg>AI</button>
-  <button data-v="settings"><svg class="ic"><use href="#i-sliders"/></svg>设置</button>
+  <button data-v="feed" class="on" data-en="FEED"><svg class="ic"><use href="#i-list"/></svg>首页</button>
+  <button data-v="live" data-en="LIVE"><svg class="ic"><use href="#i-play"/></svg>直播</button>
+  <button data-v="panel" data-en="HISTORY"><svg class="ic"><use href="#i-clock"/></svg>记录</button>
+  <button data-v="chat" data-en="AI"><svg class="ic"><use href="#i-spark"/></svg>AI</button>
+  <button data-v="settings" data-en="SETTINGS"><svg class="ic"><use href="#i-sliders"/></svg>设置</button>
 </nav>
 
 <!-- 首次使用引导（两屏：看什么 / 从哪来）。AI 配置故意不放进这里 ——

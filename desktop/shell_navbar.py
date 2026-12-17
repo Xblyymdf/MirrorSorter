@@ -102,7 +102,8 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
                   "star": "\u2606", "star_on": "\u2605", "menu": "\u22EE"}
     # ★ 地址栏用 Segoe UI(缺中文时 GDI+ 自动 font-linking 到雅黑): 雅黑的拉丁字母
     #   又宽又钝, 一行网址里英文/数字占大头, 用雅黑一眼就廉价。
-    tb_font = Font("Segoe UI", 9.0 * scale)
+    # ★ 点值不乘 scale(GDI+ 按 DPI 自己换算), 否则 150% 下网址/占位字大得离谱
+    tb_font = Font("Segoe UI", 9.0)
 
     # 按钮贴紧成一"组"(Chrome 的后退/前进/刷新之间没有间隙), 圆形悬停底才连得起来
     BTN_W, BTN_GAP, MARGIN = int(32 * scale), 0, int(8 * scale)
@@ -219,7 +220,7 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
         工具栏是浅一档的 active, 胶囊回到更深的 bar 附近; 浅色主题工具栏近白, 胶囊
         退成浅灰。写死一个颜色在两个主题下必有一边糊在一起。
         """
-        st["tb_bg"] = _blend(st["strip"], st["bar"], 0.85)
+        st["tb_bg"] = _blend(st["strip"], st["bar"], 0.45)
 
     def _apply_tb_fg():
         # 静止态 80% 不透明度(用户指定, v0.4.55): 压住纯白的刺眼, 又保住"这是当前地址"
@@ -367,10 +368,10 @@ def install_navbar(win, api, top=0, bg_getter=None, bookmarks=None,
         elif chip_hi:
             icon_c = st["fg"]
         else:
-            icon_c = st["fg_dim"]
+            icon_c = _blend(st["fg"], st["tb_bg"], 0.62)
         g.FillPath(SolidBrush(icon_c),
                    _sparkle_path(cr[0] + cr[2] / 2.0, cr[1] + cr[3] / 2.0,
-                                 6.4 * scale))
+                                 7.0 * scale))
         # ---- 栏尾主菜单按钮(⋮): 与左侧导航组同一套悬停表现 ----
         # 三竖点自己画(MDL2 的 "More" 是横排 ⋯, 而 Chrome 是竖排 ⋮; 画圆点还能保证
         # 高 DPI 下不糊, 也不吃字体的 advance/bearing 那套坑)。

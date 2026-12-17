@@ -162,9 +162,11 @@ def install_strip(win, api, bg_rgb=(15, 17, 21), accent_getter=None, bg_getter=N
     # ★ 字体用 Segoe UI 而不是雅黑: 雅黑的拉丁字母又宽又钝, 中英混排一眼廉价。
     #   Segoe UI 缺中文字形时 GDI+ 会自动 font-linking 到雅黑, 于是"英文按 Segoe UI、
     #   中文按雅黑" —— 和 Chrome/Edge 在 Windows 上的做法一致。
-    font = Font("Segoe UI", 9.0 * scale)
-    btn_font = Font("Microsoft YaHei", 10.0 * scale)   # 自绘弹出菜单用
-    fav_font = Font("Segoe UI", 8.0 * scale, FontStyle.Bold)   # 站点图标瓦片里的字母
+    # ★ Font 的点值不乘 scale: GDI+ 会按控件 DPI 再换算一次, 乘了就是双重放大
+    #   (150% 下 9pt 变 27px, 标签标题比栏还高)。
+    font = Font("Segoe UI", 9.0)
+    btn_font = Font("Microsoft YaHei", 10.0)   # 自绘弹出菜单用
+    fav_font = Font("Segoe UI", 7.5, FontStyle.Bold)   # 站点图标瓦片里的字母
     TAB_ACTIVE = Color.FromArgb(22, 25, 32)     # 激活标签(= 工具栏底色, 两者必须同色)
     TAB_HOVER = Color.FromArgb(30, 34, 44)      # 非激活悬停
     BG = Color.FromArgb(10, 12, 16)             # 标签条底色(比工具栏深一档)
@@ -181,7 +183,7 @@ def install_strip(win, api, bg_rgb=(15, 17, 21), accent_getter=None, bg_getter=N
           "accent": Color.FromArgb(251, 114, 153),   # 默认主题粉; accent_watch 会用设置文件的强调色覆盖
           "bar": Color.FromArgb(10, 12, 16), "tab_active": Color.FromArgb(22, 25, 32),
           "tab_hover": Color.FromArgb(30, 34, 44), "fg_on": Color.FromArgb(226, 230, 238),
-          "fg_off": Color.FromArgb(150, 158, 172), "sep": Color.FromArgb(52, 57, 68)}
+          "fg_off": Color.FromArgb(166, 173, 186), "sep": Color.FromArgb(52, 57, 68)}
     # v0.3.1.44 撕出悬浮窗的拖拽可视态: 正在被拖的标签 id / 是否已进入"向下拖"提示
     st["drag_tid"] = None
     st["drag_hint"] = False
@@ -611,7 +613,7 @@ def install_strip(win, api, bg_rgb=(15, 17, 21), accent_getter=None, bg_getter=N
                 Pen(st["sep"], 1.0), 0, 0, pop.Width - 1, pop.Height - 1)
             pop.KeyDown += lambda _s, e: _close() if int(e.KeyCode) == 27 else None
 
-            for i, (label, kind) in enumerate((("浏览器", "browser"),
+            for i, (label, kind) in enumerate((("起始页", "browser"),
                                                ("副信息流", "feed"))):
                 b = WinForms.Button()
                 b.Text = label
