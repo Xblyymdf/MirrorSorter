@@ -361,7 +361,10 @@ html[data-theme="light"] .pb.xhh,html[data-theme="light"] .mark.xhh{color:#8a641
     opacity:1;transform:translateX(-50%) translateY(0)}
 }
 #list.big .card .media{flex-direction:column}
-#list.big .card .thumb{width:100%;aspect-ratio:16/9;max-height:200px}
+/* 高度只由 aspect-ratio 决定, 不要再加 max-height 上限: 卡片在大窗/宽屏下会变宽, 
+   一旦被 max-height 钳住, 比例就从 16:9 被压成扁条(大封面只拉宽不加高),
+   object-fit:cover 再把画面上下裁掉 —— 用户报的「封面显示不全、比例有问题」。 */
+#list.big .card .thumb{width:100%;aspect-ratio:16/9}
 /* 大图模式不显示简介（用户要求）：封面已经够大，两行简介只会把卡片拖长。
    文字帖例外: 它没有封面, 再藏简介就只剩一行标题 —— 那样比空图位更糟。 */
 #list.big .card .desc{display:none}
@@ -371,10 +374,10 @@ html[data-theme="light"] .pb.xhh,html[data-theme="light"] .mark.xhh{color:#8a641
    文字帖例外: 正文已经铺满, 不再留带, 悬停时按钮直接盖住最后一行。 */
 #list.big .card{position:relative;contain-intrinsic-size:auto 250px}
 /* 文字帖的「文字封面」(v0.3.1.61 用户要求标题对齐): 和封面同宽的 16:9 面板, 里面铺正文开头。
-   尺寸算法与 .thumb 完全一致(width:100% / aspect-ratio 16:9 / max-height 200px),
+   尺寸算法与 .thumb 完全一致(width:100% / aspect-ratio 16:9, 同样不设 max-height),
    所以有没有封面, 标题都落在同一条线上; 单栏/双栏不显示(那时正文本来就在卡片里)。 */
 .tpanel{display:none}
-#list.big .card .tpanel{display:block;width:100%;aspect-ratio:16/9;max-height:200px;overflow:hidden;
+#list.big .card .tpanel{display:block;width:100%;aspect-ratio:16/9;overflow:hidden;
   border-radius:8px;background:var(--panel2);padding:10px 12px;margin-bottom:8px}
 #list.big .card .tpanel .tq{font-size:12.5px;line-height:1.65;color:var(--fg2);
   display:-webkit-box;-webkit-line-clamp:6;-webkit-box-orient:vertical;overflow:hidden}

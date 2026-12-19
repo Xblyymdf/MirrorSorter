@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-洞鉴虚明 · 基础版 (v0.5.0dsk)
+洞鉴虚明 · 基础版 (v0.5.2dsk)
 ==========================
 本地运行的洞鉴虚明：读取 B站 内容 → 黑白名单/AI 分拣 → 推荐流 + 数据源状态 + AI 聊天。
 
@@ -73,7 +73,7 @@ if _PORT_ENV:
         PORTS = (int(_PORT_ENV),)
     except Exception:
         pass
-APP_VER = "v0.5.0dsk"   # 与 web/index.html 页脚保持一致; 窗口壳(app_window.py)标题也用它
+APP_VER = "v0.5.2dsk"   # 与 web/index.html 页脚保持一致; 窗口壳(app_window.py)标题也用它
 # 本机回环请求必须绕过系统代理: 用户开着 Clash/V2Ray/公司代理时, 环境里的 http_proxy 会把
 # 127.0.0.1 的请求转给代理服务器, 轻则 502, 重则心跳连续失败 -> 悬浮球探活 2 轮不过自我了断,
 # 表现为「球莫名消失/点定位没反应」。这里建一个禁用代理的 opener 专供本地调用; 外网 API 仍走
@@ -866,6 +866,8 @@ def db():
            (v0.3.1.31 实测)。(action, key) 复合索引让 action 走等值查找、key 天然有序,
            DISTINCT 免排序; 表长大以后这就是 O(n) → O(log n)。 */
         CREATE INDEX IF NOT EXISTS idx_feedback_action_key ON feedback(action, key);
+        /* v0.5.2: 点赞条目快照 —— items 池 7 天清理后, 点赞仍能当相关链种子(旧版查不到就退化成泛热门) */
+        CREATE TABLE IF NOT EXISTS liked_items(key TEXT PRIMARY KEY, json TEXT, ts INTEGER);
         CREATE TABLE IF NOT EXISTS blacklist(kind TEXT, value TEXT, PRIMARY KEY(kind, value));
         CREATE TABLE IF NOT EXISTS saved(key TEXT, kind TEXT, ts INTEGER, json TEXT, PRIMARY KEY(key, kind));
         CREATE TABLE IF NOT EXISTS history(key TEXT, ts INTEGER, json TEXT, PRIMARY KEY(key));
@@ -1065,7 +1067,7 @@ DEFAULTS = {
     "bili_follow_months": "1",  # B站关注的人: 只强调最近N个月发布(0=不限, 滑条0-12)
     "cf_blk_on": "1",         # 评论筛选: 屏蔽黑名单(作者名单+已同步B站拉黑)内用户评论(1=开)
     "cf_min_level": "2",      # 评论筛选: 屏蔽B站等级低于N级的用户评论(1=不过滤)
-    "ai_full_scan": "0",      # AI推荐模式: 1=所有候选都AI评分+推荐理由(费token), 0=只评热度前120条
+    "ai_full_scan": "0",      # AI推荐模式: 1=所有候选都AI评分+推荐理由(费token), 0=关闭(只走机器规则/偏好词, 不评分)
     "ai_interest_min": "0",   # 推荐标准: 兴趣分门槛(0=不限, 5=一般, 7=严格)
     "ai_batch": "15",         # 省钱方式: 每批评分条数(15=稳, 30=省一半请求)
     "ai_cache_hours": "24",   # 省钱方式: 评分缓存时长(24h/48h)
@@ -1400,6 +1402,11 @@ def pick_seeds(items):
     for (k,) in db().execute(
             "SELECT key FROM feedback WHERE action='like' ORDER BY ts DESC LIMIT 6").fetchall():
         r = db().execute("SELECT json FROM items WHERE key=?", (k,)).fetchone()
+        if not r:
+            try:   # 旧条目可能已被 7 天清理, 读点赞时存下的快照
+                r = db().execute("SELECT json FROM liked_items WHERE key=?", (k,)).fetchone()
+            except Exception:
+                r = None
         if r:
             try:
                 likes.append(json.loads(r[0]))
@@ -1421,6 +1428,13 @@ def pick_seeds(items):
                 seeds.append(random.choice(pool))
             if len(seeds) >= 4:
                 break
+    if not seeds:
+        # 兜底: 先用命中偏好备注的条目当种子(相关链才跟用户想看的相关), 没命中才退泛热门。
+        pk = [k.lower() for k in pref_all_kws()]
+        hit = [it for it in items if pk and _kw_hit((it.get("title") or "").lower(), pk)]
+        if hit:
+            hit.sort(key=lambda x: -(x.get("views") or 0))
+            seeds = random.sample(hit[:20], min(4, len(hit)))
     if not seeds:
         top = sorted(items, key=lambda x: -x["views"])[:20]
         seeds = random.sample(top, min(4, len(top)))
@@ -1697,6 +1711,16 @@ def random_word_candidates(enabled):
     return words or [w for ws in RANDOM_BY_GROUP.values() for w in ws]
 
 
+_KW_META = ("屏蔽", "筛选", "过滤", "收藏夹", "弹幕互动", "检索", "搜索", "插件")
+
+
+def _kw_is_meta(k):
+    """AI 从聊天/收藏夹上下文生成的"软件工具类"元词(如 B站屏蔽工具/收藏夹管理):
+    它们是用户在聊软件本身, 不是内容兴趣, 拿去搜只会灌回软件介绍视频。"""
+    k = (k or "").lower()
+    return any(m in k for m in _KW_META)
+
+
 def ensure_kw_pool():
     """可生长的词池: 词带分区标记, 切换分区自动清非本域旧词; 少于20个时补足。"""
     global _fetch_count
@@ -1705,6 +1729,16 @@ def ensure_kw_pool():
     cnt = db().execute("SELECT COUNT(*) FROM kw").fetchone()[0]
     added, tags = [], []
     t = int(time.time())
+    if sget("kw_clean_v1") != "1":   # 一次性清掉旧版已经灌进池子的软件工具元词
+        try:
+            with _db_lock:
+                for (w,) in db().execute("SELECT kw FROM kw WHERE gid='ai'").fetchall():
+                    if _kw_is_meta(w):
+                        db().execute("DELETE FROM kw WHERE kw=?", (w,))
+                db().commit()
+            sset("kw_clean_v1", "1")
+        except Exception:
+            pass
     if cnt and gids != all_gids:   # 只开了部分分区 → 清掉非本域旧词(AI词保留)
         with _db_lock:
             db().execute("DELETE FROM kw WHERE gid IS NULL OR (gid != 'ai' AND gid NOT IN (%s))"
@@ -1731,6 +1765,8 @@ def ensure_kw_pool():
                     {"role": "user", "content": "用户信息:\n" + (user_context() or "(无)")[:800]}],
                     max_tokens=300)
                 for k in [x.strip() for x in json.loads(content).get("keywords", []) if x.strip()]:
+                    if _kw_is_meta(k):
+                        continue   # v0.5.2: 聊天/收藏夹带出来的软件工具词不是内容兴趣, 不入词池
                     added.append(k)
                     tags.append("ai")
             except Exception:
@@ -1743,6 +1779,8 @@ def ensure_kw_pool():
                 {"role": "user", "content": "用户信息:\n" + (user_context() or "(无)")[:800]}],
                 max_tokens=300)
             for k in [x.strip() for x in json.loads(content).get("keywords", []) if x.strip()]:
+                if _kw_is_meta(k):
+                    continue   # v0.5.2: 聊天/收藏夹带出来的软件工具词不是内容兴趣, 不入词池
                 added.append(k)
                 tags.append("ai")
         except Exception:
@@ -7277,7 +7315,9 @@ def fetch_account_profile():
 
     authors, titles = [], []
     try:
-        h = bili_get("https://api.bilibili.com/x/web-interface/history/cursor?ps=30&type=video")
+        # v0.5.2: type=video 实测返回 code=-400(被 except 吞掉 → 作者/关键词画像恒为空),
+        # type=all 正常返回最近 30 条观看记录。
+        h = bili_get("https://api.bilibili.com/x/web-interface/history/cursor?ps=30&type=all")
         for it in (h.get("data") or {}).get("list") or []:
             a = it.get("author_name") or ((it.get("owner") or {}) or {}).get("name", "")
             if a:
@@ -7609,7 +7649,10 @@ def fetch_following_videos(max_up=20, per_up=30, total_cap=60):
     _set_following_identities(names, mids)   # 缓存UID供正常视频稳定标注，昵称仅兼容旧条目
     if not ups:
         return [], ""
-    ups = ups[:max_up]
+    # v0.5.2: 关注几百人时固定取前 20 个 → 其余人的投稿永远抓不到; 每轮随机抽 max_up 个覆盖全员
+    # (身份标注仍用上面的全集 names/mids, 不受影响)。
+    if len(ups) > max_up:
+        ups = random.sample(ups, max_up)
     items, seen = [], set()
     try:
         for (umid, _uname), d in zip(ups, _FX.map(
@@ -12488,9 +12531,14 @@ def bake_universe(payload, quick=False):
         kept.sort(key=lambda x: (0 if x.get("_scored") else 1,
                                  -x["interest"] * x["_w"], -x["views"] * x["_w"]))
     else:
+        # v0.5.2: 优先级分层 —— 偏好词直搜(用户主动搜的意图) > 常看作者 > 标题命中偏好/账号词 > 播放量。
+        # 旧版偏好直搜和泛内容同层按播放量排, 且标题匹配区分大小写("RimWorld" 匹配不到 "rimworld"),
+        # 用户明写想看的内容在池里沉底。
+        _acct_low = [k.lower() for k in acct_kws]
         kept.sort(key=lambda x: (
-            0 if x["author"] in acct_authors else 1,
-            0 if acct_kws and any(k in x["title"] for k in acct_kws) else 1,
+            0 if x.get("pref_kw") else
+            (1 if x["author"] in acct_authors else
+             (2 if _acct_low and _kw_hit((x.get("title") or "").lower(), _acct_low) else 3)),
             -(x.get("views") or 0) * x["_w"],
             shown_map.get(x["key"], 0)))   # 同分: 出现更早的先轮换回来
     kept = mix_sources(kept)   # 混排: 来源交错, 同类(词/源)不扎堆
@@ -12606,8 +12654,44 @@ def is_serious_ok(it):
     return False
 
 
+def _declump_src(items, max_run=2, look=12):
+    """同来源(src)局部去连片: 只换位不重排, 保住上游排好的优先级。
+    v0.5.2 起 mix_sources 平台内改用它取代 _bucket_mix 的桶内 random.shuffle ——
+    旧版洗牌会把槽位交错和 bake 的优先级(偏好直搜 > 常看作者 > 偏好标题 > 播放量)整段打乱,
+    偏好内容进不了首屏。只在同源连成片时, 到后面 look 条内找一个异源条目换上来。"""
+    out = list(items)
+    n = len(out)
+    if n < max_run + 2 or look < 1:
+        return out
+    src = [(it.get("src") or it.get("gid") or "other") for it in out]
+
+    def run_at(i):
+        s = src[i]
+        c = 1
+        j = i - 1
+        while j >= 0 and src[j] == s:
+            c += 1
+            j -= 1
+        j = i + 1
+        while j < n and src[j] == s:
+            c += 1
+            j += 1
+        return c
+
+    for i in range(n):
+        s = src[i]
+        if run_at(i) <= max_run:
+            continue
+        for j in range(i + 1, min(n, i + 1 + look)):
+            if src[j] != s and run_at(j) <= max_run:
+                out[i], out[j] = out[j], out[i]
+                src[i], src[j] = src[j], src[i]
+                break
+    return out
+
+
 def _bucket_mix(kept):
-    """按来源桶加权交错混排: 同词/同源/同平台内容按占比均匀散布, 避免整屏同类扎堆。
+    """按来源桶加权交错混排(兼容保留; v0.5.2 起 mix_sources 平台内改用 _declump_src 保序)。
     旧版普通轮转的缺陷: 桶大小不均时小桶先耗尽, 大桶剩余内容尾部连片输出(扎堆根源);
     现改为 credit 加权轮转(权重=桶大小), 大桶按比例散布而非堆积; 桶内先洗牌打散抓取顺序。"""
     buckets = {}
@@ -12686,13 +12770,13 @@ def mix_sources(kept):
         pname = it.get("platform") or "B站"
         groups.setdefault(pname, []).append(it)
     if len(groups) <= 1:
-        return _enforce_platform_spacing(_bucket_mix(kept))
+        return _enforce_platform_spacing(_declump_src(kept))
     active = {n: w for n, w in weights.items() if n in groups and w > 0}
     if not active:
         active = {n: weights.get(n, 5) for n in groups}
     if len(active) == 1:
-        return _enforce_platform_spacing(_bucket_mix(groups[next(iter(active))]))
-    mixed = {n: _bucket_mix(g) for n, g in groups.items() if n in active}
+        return _enforce_platform_spacing(_declump_src(groups[next(iter(active))]))
+    mixed = {n: _declump_src(g) for n, g in groups.items() if n in active}
     total = sum(len(v) for v in mixed.values())
     if total == 0:
         return []
@@ -13610,12 +13694,31 @@ def _profile_signals():
             "topics": {t.lower() for t in topics}, "areas": areas}
 
 
+def _kw_hit(text, kws):
+    """关键词命中: 1~3 位纯拉丁/数字词按词边界匹配, 避免 'ai' 命中 'said'/'detail'、
+    'cs' 命中 'css'; 中文词与长英文词仍子串匹配(中文无词边界, 'unity' 要能命中 'unity3d')。"""
+    if not text:
+        return False
+    for k in kws:
+        k = (k or "").strip().lower()
+        if not k:
+            continue
+        if re.fullmatch(r"[a-z0-9]{1,3}", k):
+            if re.search(r"(?<![a-z0-9])" + re.escape(k) + r"(?![a-z0-9])", text):
+                return True
+        elif k in text:
+            return True
+    return False
+
+
 def _slot_of(it, sig, med, now):
-    """槽位分类: 舒适(画像命中) / 热点(资讯+显著高热) / 拓展(优质) / 兜底舒适。"""
+    """槽位分类: 舒适(画像命中) / 热点(资讯+显著高热) / 拓展(优质或中性) / 兜底拓展。
+    兜底不再是舒适: 旧版没命中画像的泛内容全落进舒适区(60% 权重), 把真正命中偏好的内容稀释掉;
+    没画像信号的内容本就该算「拓展」(20% 权重), 靠播放量/热度进热点区。"""
     text = ((it.get("title") or "") + " " + (it.get("desc") or "") + " " +
             (it.get("tag") or "") + " " + (it.get("tname") or "") +
             " " + (it.get("topic") or "") + " " + (it.get("author") or "")).lower()
-    if any(k in text for k in sig["prefs"]) or (it.get("author") or "") in sig["authors"]:
+    if _kw_hit(text, sig["prefs"]) or (it.get("author") or "") in sig["authors"]:
         return "comfort"
     topic = (it.get("topic") or "").strip()
     if topic and topic.lower() in sig["topics"]:
@@ -13629,7 +13732,7 @@ def _slot_of(it, sig, med, now):
         return "social"
     if (it.get("interest") or 5) >= 7 or vw >= med:
         return "expand"
-    return "comfort"
+    return "expand"   # 兜底: 未命中画像 → 拓展区(不再是舒适区)
 
 
 def _explore_candidates(exclude, limit=30):
@@ -13739,7 +13842,7 @@ def planned_feed(acts, new_session=False, exclude=None):
     keep, dropped = [], 0
     tmp = tmp_block_kws()
     scores = {}
-    dkws = dislike_keywords() if full else []
+    dkws = dislike_keywords()   # v0.5.2: 厌恶词在规划层对所有模式生效(补 tag 后到达的条目也能拦住)
     if full:
         try:
             cached, _ = _load_cache(acts, score_ttl())
@@ -13756,6 +13859,15 @@ def planned_feed(acts, new_session=False, exclude=None):
             text = ((it.get("title") or "") + (it.get("tag") or "") + (it.get("tname") or "")
                     + (it.get("topic") or "") + (it.get("desc") or "")).lower()
             if any(k in text for k in tmp):
+                dropped += 1
+                continue
+        if dkws:
+            # 统一小写 + 覆盖 tag/tname/topic/author: 旧版只在全量AI分支里、且区分大小写、
+            # 还没算 tag → 事后补回的官方标签命中了厌恶词也拦不住。
+            text = ((it.get("title") or "") + " " + (it.get("desc") or "") + " " +
+                    (it.get("tag") or "") + " " + (it.get("tname") or "") + " " +
+                    (it.get("topic") or "") + " " + (it.get("author") or "")).lower()
+            if any(k in text for k in dkws):
                 dropped += 1
                 continue
         if full:
@@ -13795,9 +13907,6 @@ def planned_feed(acts, new_session=False, exclude=None):
             if "facts" in sc and not sc.get("facts") and _is_newsy(it) and (sc.get("density") or 0) < 6:
                 dropped += 1
                 continue   # 资讯无事实锚点+低密度 → 纯情绪输出
-            if dkws and any(k in (it.get("title", "") + sc.get("topic", "") + it.get("desc", "")) for k in dkws):
-                dropped += 1
-                continue
             it["reason"] = sc.get("reason", "") or ""
             it["topic"] = sc.get("topic", "") or ""
             it["interest"] = sc.get("interest", 5)
@@ -16621,6 +16730,12 @@ class Handler(BaseHTTPRequestHandler):
                     db().execute("INSERT INTO feedback(key,author,action,ts) VALUES(?,?,?,?)",
                                  (key, it.get("author", ""), action, int(time.time())))
                     changed = True
+                    if action == "like" and it:
+                        try:   # 点赞快照: items 池 7 天会清掉旧条目, 点赞种子不能再依赖 items 还在
+                            db().execute("INSERT OR REPLACE INTO liked_items(key,json,ts) VALUES(?,?,?)",
+                                         (key, json.dumps(it, ensure_ascii=False), int(time.time())))
+                        except Exception:
+                            pass
             db().commit()
             if changed and action in ("dislike", "undodislike"):
                 # 负反馈生效信号: 计划缓存键含 feedback_sig → 下次规划强制重排,

@@ -195,7 +195,7 @@
         <button class="svItem" data-sec="data"><svg class="ic"><use href="#i-trash"/></svg>数据</button>
         <button class="svItem" data-sec="disclaimer"><svg class="ic"><use href="#i-inbox"/></svg>免责声明</button>
       </div>
-      <div class="svVer">洞鉴虚明 v0.5.0dsk</div>
+      <div class="svVer">洞鉴虚明 v0.5.2dsk</div>
     </nav>
   </aside>
 
@@ -396,6 +396,9 @@
           <div class="fld"><span class="lbl">AI 功能总开关</span>
             <div class="row"><button id="aiToggle" style="flex:1">开启 AI 功能</button>
               <span id="aiState" class="lbl" style="margin:0"></span></div></div>
+          <div class="fld"><span class="lbl">AI 全量评分（所有候选都评分 + 推荐理由；费 token，关闭则只按机器规则与偏好词）</span>
+            <div class="row"><button id="aiFullScan" style="flex:1">开启 AI 全量评分</button>
+              <span id="aiFullScanState" class="lbl" style="margin:0"></span></div></div>
           <div class="fld"><span class="lbl">API 地址</span><input id="aiBase" placeholder="https://api.deepseek.com/v1"></div>
           <div class="fld"><span class="lbl">API Key</span><input id="aiKey" type="password" placeholder="sk-..."></div>
           <div class="fld"><span class="lbl">模型（可直接输入，或从下拉里选预置）</span>
@@ -657,7 +660,7 @@
           <h3 data-en="DISCLAIMER">免责声明</h3>
           <div id="disclaimerBody" class="disc"></div>
           <button id="btnDisclaimer">我已阅读并同意</button>
-          <p class="tip" style="margin-top:14px">洞鉴虚明 v0.5.0dsk │ 数据只存本机</p>
+          <p class="tip" style="margin-top:14px">洞鉴虚明 v0.5.2dsk │ 数据只存本机</p>
         </section>
       </div>
     </div>

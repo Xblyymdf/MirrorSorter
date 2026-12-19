@@ -2574,6 +2574,14 @@
       $("#aiToggle").textContent = on ? "已开启 AI 功能" : "开启 AI 功能";
       $("#aiToggle").classList.toggle("on", on);
       $("#aiState").textContent = s.ai_ok ? "已配置" : "未配置";
+      const fs = s.ai_full_scan === "1";
+      const fsel = $("#aiFullScan");
+      if (fsel) {
+        fsel.textContent = fs ? "已开启 AI 全量评分" : "开启 AI 全量评分";
+        fsel.classList.toggle("on", fs);
+        const fst = $("#aiFullScanState");
+        if (fst) fst.textContent = fs ? "评分/语义厌恶生效中" : "未开启（不评分）";
+      }
       const pi = $("#priceIn"), po = $("#priceOut");
       if (pi) pi.value = s.price_in || "";
       if (po) po.value = s.price_out || "";
@@ -2720,6 +2728,14 @@
     loadSettings();
     // 只有「开启」要提醒（会花钱）；关闭是成功操作，界面自己会表达，不弹
     if (on) toast("AI 功能已开启（会消耗 token）", true);
+  };
+  const fsel = $("#aiFullScan");
+  if (fsel) fsel.onclick = async () => {
+    const on = !fsel.classList.contains("on");
+    const r = await save("/api/settings", { ai_full_scan: on ? "1" : "0" }, "切换 AI 全量评分");
+    if (!r) return;
+    loadSettings();
+    if (on) toast("AI 全量评分已开启（会消耗 token）", true);
   };
   $("#aiSave").onclick = async () => {
     const r = await save("/api/settings", {
